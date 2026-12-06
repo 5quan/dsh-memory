@@ -33,7 +33,11 @@ export const Config = z.object({
   }).description('原文采集范围与子会话过滤'),
   digest: z.object({
     maxChunkTokens: z.number().step(1).min(1).default(24_000).description('日报抽取单块 Token 上限（超出自动日内分块）'),
-  }).description('日报抽取分块配置'),
+    llm: z.object({
+      provider: z.string().default('').volatile().description('日结（Digest）专用模型提供方（留空回退通用 llm 或默认模型）'),
+      model: z.string().default('').volatile().description('日结（Digest）专用模型 ID（留空回退通用 llm 或默认模型）'),
+    }).description('日结专用模型覆盖'),
+  }).description('日报抽取分块与模型配置'),
   onboarding: z.object({
     enabled: z.boolean().default(true).volatile().description('是否在空画像首次进入正常会话时自动触发冷启动问卷'),
   }).description('初始画像冷启动引导'),
@@ -73,6 +77,10 @@ export const Config = z.object({
     maxAddPerRun: z.number().step(1).min(0).default(5).volatile().description('单次做梦允许向 PROFILE.md 新增（add）条目的最大提案数（独立于存量修改比例上限）'),
     rejectCooldownDays: z.number().step(1).min(0).default(30).volatile().description('用户驳回某 Dream 提案后的免重提冷却天数'),
     instructions: z.string().default('').volatile().description('可选自然语言做梦整理目标（告知关注重点）'),
+    llm: z.object({
+      provider: z.string().default('').volatile().description('做梦（Dream）专用模型提供方（留空回退通用 llm 或默认模型）'),
+      model: z.string().default('').volatile().description('做梦（Dream）专用模型 ID（留空回退通用 llm 或默认模型）'),
+    }).description('做梦专用模型覆盖'),
   }).description('Dream 后台巩固整理（M4）'),
   sections: z.object({
     profile: z.object({
@@ -106,9 +114,9 @@ export const Config = z.object({
     requireConfirmOnOverwrite: z.boolean().default(true).volatile().description('覆盖/淘汰或修改锁定条目时是否强制人工确认'),
   }).description('每日缓冲区准入策略'),
   llm: z.object({
-    provider: z.string().default('').volatile().description('日结/做梦专用模型提供方（留空继承默认模型）'),
-    model: z.string().default('').volatile().description('日结/做梦专用模型 ID（留空继承默认模型）'),
-  }).description('后台整理模型覆盖'),
+    provider: z.string().default('').volatile().description('日结/做梦通用模型提供方回退（留空继承默认模型）'),
+    model: z.string().default('').volatile().description('日结/做梦通用模型 ID 回退（留空继承默认模型）'),
+  }).description('后台整理通用模型回退'),
 })
 
 export function isVolatileRef(value) {
@@ -183,6 +191,7 @@ const positiveNumber = (value, fallback) => (typeof value === 'number' && Number
 const boolOr = (value, fallback) => (typeof value === 'boolean' ? value : fallback)
 const stringOr = (value, fallback) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback)
 const trimmedString = (value, fallback) => (typeof value === 'string' ? value.trim() : fallback)
+const optionalNonEmptyString = value => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
 const stringList = (value, fallback) => (
   Array.isArray(value) ? value.map(item => String(item ?? '').trim()).filter(Boolean) : [...fallback]
 )
@@ -218,6 +227,7 @@ export function normalizeConfig(raw = {}) {
 
   const rawDigest = unwrap(src.digest)
   const digestObj = rawDigest && typeof rawDigest === 'object' ? rawDigest : {}
+  const rawDigestLlm = unwrap(digestObj.llm) ?? {}
 
   const rawSections = unwrap(src.sections) ?? {}
   const rawBuffer = unwrap(src.buffer) ?? {}
@@ -229,6 +239,7 @@ export function normalizeConfig(raw = {}) {
   const rawGuard = unwrap(src.guard) ?? {}
   const rawCorrection = unwrap(src.correction) ?? {}
   const rawDream = unwrap(src.dream) ?? {}
+  const rawDreamLlm = unwrap(rawDream.llm) ?? {}
   const rawLlm = unwrap(src.llm) ?? {}
 
   const rawRolloverInterval = unwrap(src.rolloverCheckIntervalMs)
@@ -244,6 +255,7 @@ export function normalizeConfig(raw = {}) {
     },
     digest: {
       maxChunkTokens: positiveInt(unwrap(digestObj.maxChunkTokens), 24_000),
+      llm: {},
     },
     sections: {
       profile: buildLiveSection(rawSections.profile, { enabled: true, maxTokens: 2000 }),
@@ -299,6 +311,9 @@ export function normalizeConfig(raw = {}) {
   defineLiveField(config.correction, 'autoCapture', rawCorrection.autoCapture, v => boolOr(v, true))
   defineLiveField(config.correction, 'defaultSection', rawCorrection.defaultSection, v => stringOr(v, '长期规矩与边界'))
 
+  defineLiveField(config.digest.llm, 'provider', rawDigestLlm.provider, optionalNonEmptyString)
+  defineLiveField(config.digest.llm, 'model', rawDigestLlm.model, optionalNonEmptyString)
+
   defineLiveField(config.dream, 'enabled', rawDream.enabled, v => boolOr(v, true))
   defineLiveField(config.dream, 'useLlm', rawDream.useLlm, v => boolOr(v, false))
   defineLiveField(config.dream, 'intervalDays', rawDream.intervalDays, v => positiveInt(v, 7))
@@ -312,9 +327,12 @@ export function normalizeConfig(raw = {}) {
   defineLiveField(config.dream, 'maxAddPerRun', rawDream.maxAddPerRun, v => nonNegativeInt(v, 5))
   defineLiveField(config.dream, 'rejectCooldownDays', rawDream.rejectCooldownDays, v => nonNegativeInt(v, 30))
   defineLiveField(config.dream, 'instructions', rawDream.instructions, v => trimmedString(v, ''))
+  config.dream.llm = {}
+  defineLiveField(config.dream.llm, 'provider', rawDreamLlm.provider, optionalNonEmptyString)
+  defineLiveField(config.dream.llm, 'model', rawDreamLlm.model, optionalNonEmptyString)
 
-  defineLiveField(config.llm, 'provider', rawLlm.provider, v => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined))
-  defineLiveField(config.llm, 'model', rawLlm.model, v => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined))
+  defineLiveField(config.llm, 'provider', rawLlm.provider, optionalNonEmptyString)
+  defineLiveField(config.llm, 'model', rawLlm.model, optionalNonEmptyString)
 
   return config
 }
@@ -331,6 +349,13 @@ export function snapshotLiveConfig(config) {
     ingest: {
       subagentPolicy: config.ingest.subagentPolicy,
       injectSubagentContext: config.ingest.injectSubagentContext,
+    },
+    digest: {
+      maxChunkTokens: config.digest.maxChunkTokens,
+      llm: {
+        provider: config.digest.llm.provider ?? null,
+        model: config.digest.llm.model ?? null,
+      },
     },
     onboarding: { enabled: config.onboarding.enabled },
     briefing: {
@@ -366,6 +391,10 @@ export function snapshotLiveConfig(config) {
       maxAddPerRun: config.dream.maxAddPerRun,
       rejectCooldownDays: config.dream.rejectCooldownDays,
       instructions: config.dream.instructions,
+      llm: {
+        provider: config.dream.llm.provider ?? null,
+        model: config.dream.llm.model ?? null,
+      },
     },
     sections: {
       profile: { enabled: config.sections.profile.enabled, maxTokens: config.sections.profile.maxTokens },

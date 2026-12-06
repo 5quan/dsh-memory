@@ -28,17 +28,25 @@ const CHUNK_MAP_SYSTEM_PROMPT = `请从这一段当天的对话切片中提取�
 3. 将相对时间结合目标逻辑日期换算为绝对 ISO 日期（YYYY-MM-DD），明确保留助手做出的承诺与已执行的外部动作。
 4. 区分单次任务与长期规矩，保持简洁客观陈述，不要遗漏用户纠偏。`
 
-export function resolveModelSelection(ctx, config) {
-  if (config.llm.provider && config.llm.model) {
-    return { provider: config.llm.provider, model: config.llm.model }
+export function resolveModelSelection(ctx, config, role) {
+  const roleLlm = role === 'digest'
+    ? config?.digest?.llm
+    : role === 'dream'
+      ? config?.dream?.llm
+      : undefined
+  const preferredProvider = roleLlm?.provider ?? config?.llm?.provider
+  const preferredModel = roleLlm?.model ?? config?.llm?.model
+
+  if (preferredProvider && preferredModel) {
+    return { provider: preferredProvider, model: preferredModel }
   }
   try {
     const defSvc = typeof ctx?.get === 'function' ? ctx.get('agentDefaultModel') : ctx?.agentDefaultModel
     const sel = defSvc?.currentSelection?.()
     if (sel?.provider && sel?.model) {
       return {
-        provider: config.llm.provider ?? sel.provider,
-        model: config.llm.model ?? sel.model,
+        provider: preferredProvider ?? sel.provider,
+        model: preferredModel ?? sel.model,
         ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
       }
     }
@@ -50,8 +58,8 @@ export function resolveModelSelection(ctx, config) {
       const sel = agents[i]?.model?.current?.()
       if (sel?.provider && sel?.model) {
         return {
-          provider: config.llm.provider ?? sel.provider,
-          model: config.llm.model ?? sel.model,
+          provider: preferredProvider ?? sel.provider,
+          model: preferredModel ?? sel.model,
           ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
         }
       }
@@ -165,7 +173,7 @@ export function createDigestApi({ ctx, config, store, bufferApi, profileApi, jou
       return { ok: true, skipped: true, reason: 'NO_MESSAGES', logicalDate }
     }
 
-    const selection = resolveModelSelection(ctx, config)
+    const selection = resolveModelSelection(ctx, config, 'digest')
     if (!selection) {
       throw new Error('No LLM provider/model resolved for daily digest generation')
     }
@@ -287,6 +295,6 @@ export function createDigestApi({ ctx, config, store, bufferApi, profileApi, jou
 
   return {
     generateDailyDigest,
-    resolveModelSelection: () => resolveModelSelection(ctx, config),
+    resolveModelSelection: (role = 'digest') => resolveModelSelection(ctx, config, role),
   }
 }

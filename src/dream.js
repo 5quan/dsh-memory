@@ -475,7 +475,7 @@ export function createDreamApi({
       )
 
       if (shouldInvokeLlm) {
-        const selection = resolveModelSelection(ctx, config)
+        const selection = resolveModelSelection(ctx, config, 'dream')
         if (!selection) {
           llmStatus = 'skipped_no_model'
         } else {
@@ -738,7 +738,7 @@ export function createDreamApi({
           missingHistoryMonths.length > 0
           && historyApi
           && config.sections.historyOverview.enabled
-          && resolveModelSelection(ctx, config)
+          && resolveModelSelection(ctx, config, 'digest')
         ) {
           for (const month of missingHistoryMonths) {
             try {

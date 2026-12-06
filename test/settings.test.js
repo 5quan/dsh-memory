@@ -7,14 +7,19 @@ import { Context } from '@deepseek-ai/cordis'
 import { createVolatile, isVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import * as dshMemoryPlugin from '../index.js'
 import { Config, normalizeConfig, snapshotLiveConfig } from '../src/config.js'
+import { resolveModelSelection } from '../src/digest.js'
 import * as profileApi from '../src/profile.js'
 
 test('Schemastery Config defines volatile live switches with safe defaults (dream.useLlm and ingest.injectSubagentContext default false)', () => {
   const parsed = Config({})
   assert.equal(isVolatile(parsed.defaultMode), true)
   assert.equal(isVolatile(parsed.ingest.injectSubagentContext), true)
+  assert.equal(isVolatile(parsed.digest.llm.provider), true)
+  assert.equal(isVolatile(parsed.digest.llm.model), true)
   assert.equal(isVolatile(parsed.dream.enabled), true)
   assert.equal(isVolatile(parsed.dream.useLlm), true)
+  assert.equal(isVolatile(parsed.dream.llm.provider), true)
+  assert.equal(isVolatile(parsed.dream.llm.model), true)
   assert.equal(isVolatile(parsed.sections.profile.enabled), true)
   assert.equal(isVolatile(parsed.sections.lessons.enabled), true)
 
@@ -26,8 +31,12 @@ test('Schemastery Config defines volatile live switches with safe defaults (drea
   const normalized = normalizeConfig(parsed)
   assert.equal(normalized.defaultMode, 'full')
   assert.equal(normalized.ingest.injectSubagentContext, false)
+  assert.equal(normalized.digest.llm.provider, undefined)
+  assert.equal(normalized.digest.llm.model, undefined)
   assert.equal(normalized.dream.enabled, true)
   assert.equal(normalized.dream.useLlm, false)
+  assert.equal(normalized.dream.llm.provider, undefined)
+  assert.equal(normalized.dream.llm.model, undefined)
   assert.equal(normalized.llm.provider, undefined)
 
   const json = Config.toJSON()
@@ -201,4 +210,134 @@ test('live volatile updates hot-reload switches in real Cordis without breaking 
   assert.equal(svc.getSettingsSnapshot().ingest.injectSubagentContext, false)
   assert.equal(rt.contextApi.sectionFor('sub-live', { agent: subAgent }), '')
   assert.equal(rt.contextApi.buildDeltaForSession('sub-live', 'default', 0, '准备运行 nginx', { agent: subAgent }), undefined)
+})
+
+test('resolveModelSelection honors digest.llm / dream.llm > llm > agentDefaultModel > active agent fallback and supports volatile live updates', async (t) => {
+  const ctxWithDefault = {
+    agentDefaultModel: { currentSelection: () => ({ provider: 'default-p', model: 'default-m', reasoningEffort: 'medium' }) },
+    agents: { list: () => [{ model: { current: () => ({ provider: 'agent-p', model: 'agent-m' }) } }] },
+  }
+  const ctxAgentOnly = {
+    agents: { list: () => [{ model: { current: () => ({ provider: 'agent-p', model: 'agent-m', reasoningEffort: 'low' }) } }] },
+  }
+
+  // 1. Default fallback: agentDefaultModel -> latest active agent
+  const emptyCfg = normalizeConfig({})
+  assert.deepEqual(resolveModelSelection(ctxWithDefault, emptyCfg, 'digest'), {
+    provider: 'default-p',
+    model: 'default-m',
+    reasoningEffort: 'medium',
+  })
+  assert.deepEqual(resolveModelSelection(ctxAgentOnly, emptyCfg, 'dream'), {
+    provider: 'agent-p',
+    model: 'agent-m',
+    reasoningEffort: 'low',
+  })
+
+  // 2. Legacy shared llm fallback + partial role override
+  const sharedCfg = normalizeConfig({
+    llm: { provider: 'shared-p', model: 'shared-flash' },
+    dream: { llm: { model: 'dream-strong' } },
+  })
+  assert.deepEqual(resolveModelSelection(ctxWithDefault, sharedCfg, 'digest'), {
+    provider: 'shared-p',
+    model: 'shared-flash',
+  })
+  assert.deepEqual(resolveModelSelection(ctxWithDefault, sharedCfg, 'dream'), {
+    provider: 'shared-p',
+    model: 'dream-strong',
+  })
+
+  // 3. Independent digest.llm and dream.llm overrides + volatile hot reload in runtime
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-split-llm-'))
+  const rawSchemaConfig = Config({
+    home: dir,
+    timeZone: 'Asia/Shanghai',
+    digest: { llm: { provider: 'digest-p', model: 'digest-flash' } },
+    dream: { useLlm: true, intervalDays: 1, minNewJournals: 1, llm: { provider: 'dream-p', model: 'dream-pro' } },
+    llm: { provider: 'shared-p', model: 'shared-m' },
+  })
+
+  await profileApi.applyProfileMutation(dir, {
+    op: 'add',
+    section: '基本身份与环境',
+    content: '拆分日结与做梦模型测试画像',
+    added: '2026-11-22',
+    source: 'manual',
+  })
+
+  const root = new Context()
+  const requests = []
+  root.provide('llm', {
+    async* stream(req) {
+      requests.push({ provider: req.provider, model: req.model, system: req.system })
+      const text = req.system.includes('每日日报')
+        ? '# 2026-11-22 日报\n## 发生了什么\n- 测试记录 [chat://2026-11-22#s1#1]\n## 做出的决定\n- （无）\n## 新建/变更的事项\n- （无）\n## 纠正与教训\n- （无）\n## 悬而未决的问题\n- （无）\n## 提到的实体\n- （无）'
+        : JSON.stringify({ proposals: [] })
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  root.provide('tools', { register: () => () => {}, get: () => undefined })
+  root.provide('systemPrompt', { section: () => () => {} })
+  root.provide('sessions', { list: () => [], get: () => undefined })
+  root.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'default-p', model: 'default-m' }) })
+
+  let rt
+  const fork = root.plugin({
+    name: 'dsh-memory',
+    inject: dshMemoryPlugin.inject,
+    Config,
+    apply(ctx) {
+      rt = dshMemoryPlugin.createMemoryRuntime(ctx, rawSchemaConfig, {
+        clock: { now: () => Date.parse('2026-11-23T14:00:00+08:00') },
+        startTimer: false,
+        autoCatchUp: false,
+      })
+    },
+  }, {})
+  await fork
+
+  t.after(async () => {
+    try { await root.fiber.dispose() } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const svc = root.get(dshMemoryPlugin.SERVICE_NAME)
+  assert.deepEqual(svc.getSettingsSnapshot().digest.llm, { provider: 'digest-p', model: 'digest-flash' })
+  assert.deepEqual(svc.getSettingsSnapshot().dream.llm, { provider: 'dream-p', model: 'dream-pro' })
+  assert.deepEqual(svc.getSettingsSnapshot().llm, { provider: 'shared-p', model: 'shared-m' })
+
+  rt.store.insertMessage({
+    sessionId: 's1',
+    seq: 1,
+    scope: 'default',
+    role: 'user',
+    text: '今天测试拆分日结与做梦模型。',
+    timestamp: Date.parse('2026-11-22T15:00:00+08:00'),
+    logicalDate: '2026-11-22',
+    anchor: 'chat://2026-11-22#s1#1',
+  })
+
+  const digestRes = await rt.digestApi.generateDailyDigest('2026-11-22', { force: true })
+  assert.equal(digestRes.ok, true)
+  assert.equal(requests.at(-1).provider, 'digest-p')
+  assert.equal(requests.at(-1).model, 'digest-flash')
+
+  const dreamRes = await rt.dreamApi.runDream({ dryRun: true, force: true })
+  assert.equal(dreamRes.llmStatus, 'ok')
+  assert.equal(requests.at(-1).provider, 'dream-p')
+  assert.equal(requests.at(-1).model, 'dream-pro')
+
+  // Clear dream.llm live -> falls back to shared config.llm without restart
+  updateVolatile(rawSchemaConfig.dream.llm.provider, createVolatile(''))
+  updateVolatile(rawSchemaConfig.dream.llm.model, createVolatile(''))
+  assert.deepEqual(svc.getSettingsSnapshot().dream.llm, { provider: null, model: null })
+
+  const dreamFallbackRes = await rt.dreamApi.runDream({ dryRun: true, force: true })
+  assert.equal(dreamFallbackRes.llmStatus, 'ok')
+  assert.equal(requests.at(-1).provider, 'shared-p')
+  assert.equal(requests.at(-1).model, 'shared-m')
 })

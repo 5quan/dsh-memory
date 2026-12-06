@@ -161,7 +161,7 @@
 
 `dsh-memory` 在入口导出符合 `@deepseek-ai/schemastery` 的 **`Config`**（见 [`src/config.js`](src/config.js)），关键开关均标记 `.volatile()`：
 - 在 DSH 设置界面中会自动生成 `dsh-memory` 表单页，修改后直接写入当前激活 Profile 的 `cordis.patch.yml`，**无需重启即可热生效**；
-- 修改 `ingest.injectSubagentContext`、`dream.*`、`briefing.enabled`、`onboarding.enabled`、`correction.autoCapture`、`sections.entities.*`、`sections.lessons.*`、`llm.*` **不会**失效今日主会话 `snapshots/` 冻结前缀，零额外 KV Cache 击穿开销。
+- 修改 `ingest.injectSubagentContext`、`digest.llm.*`、`dream.*`、`briefing.enabled`、`onboarding.enabled`、`correction.autoCapture`、`sections.entities.*`、`sections.lessons.*`、`llm.*` **不会**失效今日主会话 `snapshots/` 冻结前缀，零额外 KV Cache 击穿开销。
 
 | 配置路径 | 默认值 | 实时热生效 | 说明 |
 |---|---|---|---|
@@ -189,6 +189,8 @@
 | `dream.maxChangeRatio` | `0.2` | `.volatile()` | 单次做梦最大非锁定画像修改比例 |
 | `dream.rejectCooldownDays` | `30` | `.volatile()` | 被驳回 Dream 提案的冷却天数 |
 | `dream.instructions` | `''` | `.volatile()` | 可选自然语言做梦整理关注目标 |
+| `digest.llm.provider` / `digest.llm.model` | `''` | `.volatile()` | 日结（Digest）专用模型覆盖（优先级：`digest.llm` → `llm` → 默认模型） |
+| `dream.llm.provider` / `dream.llm.model` | `''` | `.volatile()` | 做梦（Dream）专用模型覆盖（优先级：`dream.llm` → `llm` → 默认模型） |
 | `sections.profile` | `true` / `2000` | `.volatile()` | 核心画像冻结注入开关与 Token 上限 |
 | `sections.yesterday` | `true` / `1500` | `.volatile()` | 昨日完整日报冻结注入开关与 Token 上限 |
 | `sections.recentDays` | `true` / `7` 天 / `2000` | `.volatile()` | 近 N 天精华冻结注入开关、天数与 Token 上限 |
@@ -197,7 +199,7 @@
 | `sections.lessons` | `true` / `1500` | `.volatile()` | 避坑经验卡触发词/标签动态注入开关与上限 |
 | `buffer.autoCommitSources` | `['explicit']` | `.volatile()` | 日结允许自动落盘的缓冲区来源 |
 | `buffer.requireConfirmOnOverwrite` | `true` | `.volatile()` | 覆盖/删除或改写 `pinned` 是否强制人工确认 |
-| `llm.provider` / `llm.model` | `''` | `.volatile()` | 后台日结与 Dream 专用模型覆盖（留空继承默认模型） |
+| `llm.provider` / `llm.model` | `''` | `.volatile()` | 后台日结与 Dream 通用模型回退（留空继承默认模型） |
 | `home` | `$DSH_HOME/daily-memory` | 重载生效 | 记忆根目录 |
 | `timeZone` | 系统时区 | 重载生效 | 逻辑日与日报日期格式化时区 |
 | `ingest.subagentPolicy` / `includeScopes` / `excludeSessionIds` / `digest.maxChunkTokens` | `user-only` / `24000` | 重载生效 | 子会话采集策略、Scope 白名单与分块上限 |
@@ -234,7 +236,7 @@
   4. 可选本地 SQLite `Float32Array` BLOB 向量 + RRF 混合重排派生检索（`retrieval.vector.enabled`，零外部向量库、默认关闭）；
   5. 写入侧记忆投毒 / 提示注入拦截与红队验收（`guard.blockPromptInjection`）。
 - **当前待办 Issue（Backlog）**：
-  - [`#19`](https://github.com/5quan/dsh-memory/issues/19)：拆分 `digest.llm` 与 `dream.llm` 独立模型配置（保留 `llm` 通用回退，配合 `dsh-ctrl#26`）
+  - [`#19`](https://github.com/5quan/dsh-memory/issues/19)：拆分 `digest.llm` 与 `dream.llm` 独立模型配置（保留 `llm` 通用回退，配合 `dsh-ctrl#26`，当前分支已实现）
   - [`#17`](https://github.com/5quan/dsh-memory/issues/17)：多 `scope` 场景下后台切日与 Dream 支持遍历 `ingest.includeScopes`
   - [`#16`](https://github.com/5quan/dsh-memory/issues/16)：优化可选本地向量检索（遗忘 10 层零残留、增量同步性能与语义扩展）
 

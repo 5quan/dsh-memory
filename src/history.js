@@ -208,7 +208,7 @@ export function createHistoryApi({ ctx, config, store, journalApi, warn = () => 
       return { ok: true, month, removed: true, journalCount: 0 }
     }
 
-    const selection = resolveModelSelection(ctx, config)
+    const selection = resolveModelSelection(ctx, config, 'digest')
     if (!selection) {
       throw new Error('No LLM provider/model resolved for history index generation')
     }
