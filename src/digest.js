@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { formatClock, estimateTokens } from './util.js'
 
@@ -13,11 +14,11 @@ const DIGEST_SYSTEM_PROMPT = `你是一个严谨的个人秘书记忆归档助�
 ## 纠正与教训
 ## 悬而未决的问题
 ## 提到的实体
-3. 重要条目必须保留原文提供的真实锚点，格式为 [chat://YYYY-MM-DD#session#seq]，严禁修改或编造锚点。
+3. **严格保留完整锚点**：重要条目必须保留原文提供的真实完整锚点，格式严格为 [chat://YYYY-MM-DD#session#seq]，严禁修改、编造或简写为 [#41] / [#1] 等短编号。
 4. 在"## 纠正与教训"中重点提取用户指出"不对/别这样/我说过/不要…"等纠偏及踩坑教训，统一尽量写成结构化句式\`触发场景 → 禁止/推荐做法\`（便于后续自动召回和避坑卡沉淀）。
 5. 相对时间绝对化：结合给定的目标逻辑日期，将"昨天/前天/下周三/上个月"等相对时间表述换算并写明绝对 ISO 日期（YYYY-MM-DD）。
 6. 助手承诺与已执行动作作为一等事实：明确记录助手做出的重要承诺以及已执行的外部修改/命令/发布结果（归入"发生了什么"或"新建/变更的事项"）。
-7. 表述纪律：区分单次任务临时要求与长期规则；使用简洁客观的当前认知陈述句，剔除第一人称流水账及已被证伪的死胡同猜测；严禁记录任何真实密钥/Token 值。
+7. **篇幅克制与高信息密度**：整篇日报尽量控制在 2500~4000 字以内；每条用 1~2 句简洁客观的当前认知陈述句概括，合并同一话题的连续探索回合，剔除寒暄、重复的“未实测/未修改”免责声明、已被证伪的死胡同猜测与大段原文摘抄；区分单次任务临时要求与长期规则；严禁记录任何真实密钥/Token 值。
 8. 直接输出 Markdown 正文，以 "# YYYY-MM-DD 日报" 开头，不要包代码块。`
 
 const CHUNK_MAP_SYSTEM_PROMPT = `请从这一段当天的对话切片中提取结构化要点，供后续合成为完整日报。
@@ -59,40 +60,60 @@ export function resolveModelSelection(ctx, config) {
   return undefined
 }
 
-export async function callLlmOneShot(ctx, { provider, model, reasoningEffort, system, prompt, maxTokens = 16_384, signal }) {
+export async function callLlmOneShot(ctx, {
+  provider,
+  model,
+  reasoningEffort,
+  system,
+  prompt,
+  maxTokens = 16_384,
+  signal,
+  emptyRetries = 2,
+  retryDelayMs = 1500,
+}) {
   if (!ctx?.llm?.stream) {
     throw new Error('ctx.llm.stream is unavailable')
   }
-  const assembler = new BlockAssembler()
-  const request = {
-    provider,
-    model,
-    ...(reasoningEffort ? { reasoningEffort } : {}),
-    system,
-    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-    maxTokens,
-    ...(signal ? { signal } : {}),
-  }
-  for await (const chunk of ctx.llm.stream(request)) {
-    assembler.push(chunk)
-  }
-  const finish = assembler.finish
-  if (finish?.kind === 'error') {
-    const code = finish.failure?.code ? ` (${finish.failure.code})` : ''
-    throw new Error(`LLM stream error${code}: ${finish.failure?.message ?? 'unknown error'}`)
-  }
-  if (finish?.kind === 'aborted') {
-    throw new Error(`LLM stream aborted: ${finish.failure?.message ?? 'aborted'}`)
-  }
-  const text = assembler.blocks()
-    .filter(block => block?.type === 'text' && typeof block.text === 'string')
-    .map(block => block.text)
-    .join('\n')
-    .trim()
-  if (text === '') {
+  const maxAttempts = Math.max(0, Number.isInteger(emptyRetries) ? emptyRetries : 2) + 1
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const assembler = new BlockAssembler()
+    const request = {
+      provider,
+      model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      maxTokens,
+      ...(signal ? { signal } : {}),
+    }
+    for await (const chunk of ctx.llm.stream(request)) {
+      assembler.push(chunk)
+    }
+    const finish = assembler.finish
+    if (finish?.kind === 'error') {
+      const code = finish.failure?.code ? ` (${finish.failure.code})` : ''
+      throw new Error(`LLM stream error${code}: ${finish.failure?.message ?? 'unknown error'}`)
+    }
+    if (finish?.kind === 'aborted') {
+      throw new Error(`LLM stream aborted: ${finish.failure?.message ?? 'aborted'}`)
+    }
+    const text = assembler.blocks()
+      .filter(block => block?.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n')
+      .trim()
+    if (text !== '') {
+      return text
+    }
+    if (attempt + 1 < maxAttempts && !signal?.aborted) {
+      if (retryDelayMs > 0) {
+        await delay(retryDelayMs * (attempt + 1), undefined, signal ? { signal } : undefined)
+      }
+      continue
+    }
     throw new Error('LLM returned an empty digest response')
   }
-  return text
+  throw new Error('LLM returned an empty digest response')
 }
 
 function formatMessageLine(msg, timeZone) {
@@ -185,7 +206,10 @@ export function createDigestApi({ ctx, config, store, bufferApi, profileApi, jou
       })
     }
 
-    const { markdown, unverifiedAnchors } = journalApi.verifyJournalAnchors(rawDigest, logicalDate, store)
+    const { markdown, unverifiedAnchors, repairedAnchors = [] } = journalApi.verifyJournalAnchors(rawDigest, logicalDate, store)
+    if (repairedAnchors.length > 0) {
+      warn('dsh-memory: repaired %d shorthand anchor(s) in %s journal', repairedAnchors.length, logicalDate)
+    }
     if (unverifiedAnchors.length > 0) {
       warn('dsh-memory: stripped %d unverified anchor(s) in %s journal: %s', unverifiedAnchors.length, logicalDate, unverifiedAnchors.join(', '))
     }
@@ -251,6 +275,7 @@ export function createDigestApi({ ctx, config, store, bufferApi, profileApi, jou
       logicalDate,
       path: journalApi.journalPath(config.home, logicalDate),
       unverifiedAnchors,
+      repairedAnchors,
       closedNotes,
       profileSettlement,
       entitySettlement,

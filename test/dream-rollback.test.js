@@ -7,9 +7,10 @@ import { createBufferApi } from '../src/buffer.js'
 import { normalizeConfig } from '../src/config.js'
 import { createContextApi } from '../src/context.js'
 import { createDigestApi } from '../src/digest.js'
-import { createDreamApi } from '../src/dream.js'
+import { createDreamApi, condenseJournalForDream } from '../src/dream.js'
 import * as entityApi from '../src/entities.js'
 import * as journalApi from '../src/journal.js'
+import * as lessonApi from '../src/lessons.js'
 import * as profileApi from '../src/profile.js'
 import { createRolloverApi } from '../src/rollover.js'
 import { createMemoryStore } from '../src/store.js'
@@ -73,8 +74,8 @@ function setupDreamEnv(t, { dreamConfig = {}, llmHandler } = {}) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
   })
 
-  const bufferApi = createBufferApi({ home: dir, profileApi, clock })
-  const dreamApi = createDreamApi({ ctx, config, store, profileApi, journalApi, bufferApi, entityApi, clock })
+  const bufferApi = createBufferApi({ home: dir, profileApi, lessonApi, clock })
+  const dreamApi = createDreamApi({ ctx, config, store, profileApi, journalApi, bufferApi, entityApi, lessonApi, clock })
   const digestApi = createDigestApi({ ctx, config, store, bufferApi, profileApi, journalApi, entityApi, clock })
   const contextApi = createContextApi({ ctx, config, store, profileApi, journalApi, bufferApi, entityApi, clock })
   const rolloverApi = createRolloverApi({ ctx, config, store, digestApi, contextApi, journalApi, bufferApi, dreamApi, clock })
@@ -299,4 +300,142 @@ test('rollover triggers idle Dream automatically once intervalDays & minNewJourn
   assert.ok(res.dream)
   assert.equal(res.dream.writtenProposals.length, 1)
   assert.equal(env.bufferApi.listItems({ statuses: ['pending'] }).some(i => i.source_type === 'dream'), true)
+})
+
+test('cold-start Dream runs on empty profile, separates add vs replace quotas, and settles entity aliases & lesson cards', async (t) => {
+  const proposals = [
+    {
+      target: 'profile',
+      op: 'add',
+      section: '基本信息',
+      content: '常驻深圳，2027 届计科应届生',
+      reason: '明确背景',
+    },
+    {
+      target: 'profile',
+      op: 'add',
+      section: '沟通与工作偏好',
+      content: '优先使用 pnpm 管理前端依赖',
+      reason: '工作偏好',
+    },
+    {
+      target: 'profile',
+      op: 'add',
+      section: '其他长期事实',
+      content: '超额第三条会被 maxAddPerRun=2 拦截',
+      reason: 'cap test',
+    },
+    {
+      target: 'entity:DS Bot',
+      op: 'add',
+      content: '个人助理底座，本地版本 v0.3.6',
+      aliases: ['ds-bot', 'DSBot'],
+      reason: '核心项目实体',
+    },
+    {
+      target: 'lesson:DS Bot 遗忘边界',
+      op: 'add',
+      content: '触发场景：讨论 forget 擦除 → 禁止等同于物理抹除原始聊天与快照',
+      tags: ['ds-bot', 'privacy'],
+      triggers: ['forget', '擦除'],
+      reason: '避坑经验',
+    },
+  ]
+
+  const env = setupDreamEnv(t, {
+    dreamConfig: { maxChangeRatio: 0.2, maxAddPerRun: 2, minNewJournals: 1 },
+    llmHandler: async () => JSON.stringify({ proposals }),
+  })
+
+  await journalApi.writeJournalAtomic(env.dir, '2026-11-24', '# 2026-11-24 日报\n## 做出的决定\n- 选用 DS Bot 底座\n')
+
+  // 1. Cold-start (empty PROFILE.md & lessons/) still runs LLM Dream and respects maxAddPerRun=2
+  const coldRun = await env.dreamApi.runDream({ scope: 'default', dryRun: false })
+  assert.equal(coldRun.llmStatus, 'ok')
+  assert.equal(coldRun.maxProfileProposals, 0)
+  assert.equal(coldRun.maxProfileAdds, 2)
+  assert.equal(coldRun.writtenProposals.length, 4)
+  assert.equal(coldRun.skippedReasons.some(s => s.reason === 'ADD_CAP_REACHED'), true)
+
+  // Approve and settle all Dream proposals -> verify aliases & lesson triggers persisted
+  const pendingIds = coldRun.writtenProposals.map(p => p.id)
+  await env.bufferApi.updateStatuses(pendingIds, 'approved', { by: 'user' })
+  await env.bufferApi.settleDates({
+    dates: ['2026-11-24', '2026-11-25'],
+    scope: 'default',
+    store: env.store,
+    profileApi,
+    entityApi,
+    lessonApi,
+    config: env.config,
+  })
+
+  const profileEntries = profileApi.parseProfileEntries(profileApi.readProfile(env.dir))
+  assert.equal(profileEntries.length, 2)
+
+  const dsBot = entityApi.readEntity(env.dir, 'ds-bot')
+  assert.ok(dsBot)
+  assert.equal(dsBot.aliases.includes('DSBot'), true)
+  assert.equal(dsBot.facts.length, 1)
+
+  const lesson = lessonApi.readLesson(env.dir, 'DS Bot 遗忘边界')
+  assert.ok(lesson)
+  assert.equal(lesson.triggers.includes('forget'), true)
+  assert.equal(lesson.tags.includes('privacy'), true)
+})
+
+test('small profile caps replace/retire by maxChangeRatio while allowing add up to maxAddPerRun', async (t) => {
+  const env = setupDreamEnv(t, {
+    dreamConfig: { maxChangeRatio: 0.2, maxAddPerRun: 3, minNewJournals: 1 },
+    llmHandler: async () => JSON.stringify({
+      proposals: [
+        { target: 'profile', op: 'replace', targetId: 'prof_01', content: '改写1', reason: 'r1' },
+        { target: 'profile', op: 'retire', targetId: 'prof_02', content: '淘汰2', reason: 'r2' },
+        { target: 'profile', op: 'add', section: '基本信息', content: '新增事实1', reason: 'a1' },
+        { target: 'profile', op: 'add', section: '基本信息', content: '新增事实2', reason: 'a2' },
+      ],
+    }),
+  })
+
+  await profileApi.applyProfileBatch(env.dir, [
+    { op: 'add', section: '基本信息', content: '条目一', added: '2026-11-01', source: 'extracted' },
+    { op: 'add', section: '基本信息', content: '条目二', added: '2026-11-01', source: 'extracted' },
+    { op: 'add', section: '基本信息', content: '条目三', added: '2026-11-01', source: 'extracted' },
+  ])
+  await journalApi.writeJournalAtomic(env.dir, '2026-11-24', '# 2026-11-24 日报\n## 做出的决定\n- 测试配额拆分\n')
+
+  const res = await env.dreamApi.runDream({ scope: 'default', dryRun: true })
+  assert.equal(res.maxProfileProposals, 1)
+  assert.equal(res.maxProfileAdds, 3)
+  assert.equal(res.proposals.filter(p => p.op !== 'add').length, 1)
+  assert.equal(res.proposals.filter(p => p.op === 'add').length, 2)
+  assert.equal(res.skippedReasons.some(s => s.reason === 'RATIO_CAP_REACHED' && s.candidate.targetId === 'prof_02'), true)
+})
+
+test('condenseJournalForDream keeps decisions and entities even when lessons section is huge', () => {
+  const hugeLessons = Array.from({ length: 100 }, (_, i) => `- 避坑规则 ${i + 1}：长篇描述重复踩坑经验与环境排查细节以撑大该段字符数。`).join('\n')
+  const raw = [
+    '# 2026-11-16 日报',
+    '',
+    '## 发生了什么',
+    '- 常规过程说明',
+    '',
+    '## 做出的决定',
+    '- 最终决定使用 Go 票务系统与 LangGraph 工单 Agent 两个独立项目。',
+    '',
+    '## 纠正与教训',
+    hugeLessons,
+    '',
+    '## 提到的实体',
+    '- DS Bot、DeepSeekHarness、dsh-mnemon',
+  ].join('\n')
+
+  assert.equal(raw.length > 3500, true)
+  const condensed = condenseJournalForDream(raw, 2600)
+  assert.equal(condensed.length <= 2600, true)
+  assert.equal(condensed.includes('## 纠正与教训'), true)
+  assert.equal(condensed.includes('## 做出的决定'), true)
+  assert.equal(condensed.includes('两个独立项目'), true)
+  assert.equal(condensed.includes('## 提到的实体'), true)
+  assert.equal(condensed.includes('dsh-mnemon'), true)
 })

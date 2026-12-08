@@ -69,7 +69,8 @@ export const Config = z.object({
     useLlm: z.boolean().default(false).volatile().description('做梦时是否启用 LLM 语义整理（默认关闭，仅运行确定性规则层）'),
     intervalDays: z.number().step(1).min(1).default(7).volatile().description('自动做梦所需的最小间隔天数'),
     minNewJournals: z.number().step(1).min(0).default(3).volatile().description('自动做梦所需累计新增日报数量阈值'),
-    maxChangeRatio: z.number().min(0).max(1).step(0.05).default(0.2).volatile().description('单次做梦对非锁定画像条目的最大提案比例'),
+    maxChangeRatio: z.number().min(0).max(1).step(0.05).default(0.2).volatile().description('单次做梦对非锁定画像条目的最大修改/淘汰比例'),
+    maxAddPerRun: z.number().step(1).min(0).default(5).volatile().description('单次做梦允许向 PROFILE.md 新增（add）条目的最大提案数（独立于存量修改比例上限）'),
     rejectCooldownDays: z.number().step(1).min(0).default(30).volatile().description('用户驳回某 Dream 提案后的免重提冷却天数'),
     instructions: z.string().default('').volatile().description('可选自然语言做梦整理目标（告知关注重点）'),
   }).description('Dream 后台巩固整理（M4）'),
@@ -308,6 +309,7 @@ export function normalizeConfig(raw = {}) {
     rawDream.maxChangeRatio,
     v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.2),
   )
+  defineLiveField(config.dream, 'maxAddPerRun', rawDream.maxAddPerRun, v => nonNegativeInt(v, 5))
   defineLiveField(config.dream, 'rejectCooldownDays', rawDream.rejectCooldownDays, v => nonNegativeInt(v, 30))
   defineLiveField(config.dream, 'instructions', rawDream.instructions, v => trimmedString(v, ''))
 
@@ -361,6 +363,7 @@ export function snapshotLiveConfig(config) {
       intervalDays: config.dream.intervalDays,
       minNewJournals: config.dream.minNewJournals,
       maxChangeRatio: config.dream.maxChangeRatio,
+      maxAddPerRun: config.dream.maxAddPerRun,
       rejectCooldownDays: config.dream.rejectCooldownDays,
       instructions: config.dream.instructions,
     },

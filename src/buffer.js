@@ -84,6 +84,7 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
           ...(typeof evt.expires === 'string' && evt.expires !== '' ? { expires: evt.expires } : {}),
           ...(Array.isArray(evt.tags) && evt.tags.length > 0 ? { tags: evt.tags } : {}),
           ...(Array.isArray(evt.triggers) && evt.triggers.length > 0 ? { triggers: evt.triggers } : {}),
+          ...(Array.isArray(evt.aliases) && evt.aliases.length > 0 ? { aliases: evt.aliases } : {}),
           ...(typeof evt.dream_key === 'string' && evt.dream_key !== '' ? { dream_key: evt.dream_key } : {}),
           ...(typeof evt.reason === 'string' && evt.reason !== '' ? { reason: evt.reason } : {}),
           ...(evt.conflict === true ? { conflict: true } : {}),
@@ -193,6 +194,7 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
       const id = input.id || `buf_${logicalDate.replaceAll('-', '')}_${randomUUID().slice(0, 8)}`
       const tags = mergeUniqueTerms([], Array.isArray(input.tags) ? input.tags : [])
       const triggers = mergeUniqueTerms([], Array.isArray(input.triggers) ? input.triggers : [])
+      const aliases = mergeUniqueTerms([], Array.isArray(input.aliases) ? input.aliases : [])
       const event = {
         event: 'create',
         id,
@@ -210,6 +212,7 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
         pinned: input.pinned === true,
         ...(tags.length > 0 ? { tags } : {}),
         ...(triggers.length > 0 ? { triggers } : {}),
+        ...(aliases.length > 0 ? { aliases } : {}),
         ...(typeof input.expires === 'string' && input.expires.trim() !== '' ? { expires: input.expires.trim() } : {}),
         ...(typeof input.dreamKey === 'string' && input.dreamKey.trim() !== '' ? { dream_key: input.dreamKey.trim() } : {}),
         ...(typeof input.reason === 'string' && input.reason.trim() !== '' ? { reason: input.reason.trim() } : {}),
@@ -437,6 +440,7 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
         const entityName = item.target.slice('entity:'.length).trim()
         const result = await entityApi.upsertEntity(config.home, {
           name: entityName,
+          ...(Array.isArray(item.aliases) && item.aliases.length > 0 ? { aliases: item.aliases } : {}),
           op: item.op,
           content: item.content,
           targetId: item.supersedes_id,

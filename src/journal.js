@@ -56,11 +56,13 @@ export async function writeJournalAtomic(home, date, content, { force = false } 
 }
 
 /**
- * Validate every `chat://...` anchor in generated journal markdown against `messages`.
- * Fabricated or wrong-date anchors are stripped and replaced with `[unverified]`.
+ * Validate every `chat://...` and shorthand `[#N]` anchor in generated journal markdown against `messages`.
+ * Unambiguous shorthand `[#N]` anchors are repaired to `[chat://...#N]`; fabricated, ambiguous, or wrong-date
+ * anchors are stripped and replaced with `[unverified]`.
  */
 export function verifyJournalAnchors(markdown, logicalDate, store) {
   const unverifiedAnchors = []
+  const repairedAnchors = []
   let output = String(markdown ?? '')
 
   // First handle bracketed `[chat://...]` so we don't produce double brackets `[[unverified]]`
@@ -77,7 +79,33 @@ export function verifyJournalAnchors(markdown, logicalDate, store) {
     return '[unverified]'
   })
 
-  return { markdown: output, unverifiedAnchors }
+  // Repair unambiguous shorthand `[#N]` or mark missing/ambiguous shorthand as `[unverified]`
+  let seqToAnchors
+  const getSeqMap = () => {
+    if (seqToAnchors !== undefined) return seqToAnchors
+    seqToAnchors = new Map()
+    const rows = store.getMessagesForDate?.(logicalDate) ?? []
+    for (const row of rows) {
+      if (row?.seq === undefined || row?.seq === null || !row?.anchor) continue
+      const key = String(row.seq)
+      const list = seqToAnchors.get(key) ?? []
+      if (!list.includes(row.anchor)) list.push(row.anchor)
+      seqToAnchors.set(key, list)
+    }
+    return seqToAnchors
+  }
+
+  output = output.replace(/\[#(\d+)\]/g, (full, seqStr) => {
+    const candidates = getSeqMap().get(seqStr) ?? []
+    if (candidates.length === 1) {
+      repairedAnchors.push({ raw: full, repaired: candidates[0] })
+      return `[${candidates[0]}]`
+    }
+    unverifiedAnchors.push(`#${seqStr}`)
+    return '[unverified]'
+  })
+
+  return { markdown: output, unverifiedAnchors, repairedAnchors }
 }
 
 export function parseJournalSections(markdown) {

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createBufferApi } from '../src/buffer.js'
 import { normalizeConfig } from '../src/config.js'
-import { createDigestApi } from '../src/digest.js'
+import { createDigestApi, callLlmOneShot } from '../src/digest.js'
 import * as journalApi from '../src/journal.js'
 import * as profileApi from '../src/profile.js'
 import { createRolloverApi } from '../src/rollover.js'
@@ -257,4 +257,95 @@ test('generateDailyDigest skips a date that only contains synthetic handoff ack 
   assert.equal(res.reason, 'NO_MESSAGES')
   assert.equal(llmCalls, 0)
   assert.equal(journalApi.readJournal(dir, '2026-11-25'), '')
+})
+
+test('callLlmOneShot retries transient empty responses but fails immediately on thrown errors', async () => {
+  let emptyCalls = 0
+  const retryCtx = mockLlmCtx(async () => {
+    emptyCalls += 1
+    return emptyCalls < 3 ? '   ' : 'ok-after-retry'
+  })
+  const okText = await callLlmOneShot(retryCtx, {
+    provider: 'mock',
+    model: 'mock-flash',
+    system: 'sys',
+    prompt: 'usr',
+    emptyRetries: 2,
+    retryDelayMs: 1,
+  })
+  assert.equal(okText, 'ok-after-retry')
+  assert.equal(emptyCalls, 3)
+
+  let errCalls = 0
+  const errCtx = mockLlmCtx(async () => {
+    errCalls += 1
+    throw new Error('hard boom')
+  })
+  await assert.rejects(
+    () => callLlmOneShot(errCtx, {
+      provider: 'mock',
+      model: 'mock-flash',
+      system: 'sys',
+      prompt: 'usr',
+      emptyRetries: 2,
+      retryDelayMs: 1,
+    }),
+    /hard boom/,
+  )
+  assert.equal(errCalls, 1)
+})
+
+test('verifyJournalAnchors repairs unambiguous shorthand [#N] anchors and strips ambiguous or missing ones', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-anchors-'))
+  const store = createMemoryStore(join(dir, 'archive.sqlite'))
+  t.after(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  store.insertMessage({
+    sessionId: 'codex-s1',
+    logicalDate: '2026-11-18',
+    seq: 1,
+    role: 'user',
+    text: 'first msg s1',
+    timestamp: Date.parse('2026-11-18T10:00:00+08:00'),
+    anchor: 'chat://2026-11-18#codex-s1#1',
+  })
+  store.insertMessage({
+    sessionId: 'codex-s1',
+    logicalDate: '2026-11-18',
+    seq: 41,
+    role: 'assistant',
+    text: 'unique seq 41',
+    timestamp: Date.parse('2026-11-18T10:01:00+08:00'),
+    anchor: 'chat://2026-11-18#codex-s1#41',
+  })
+  store.insertMessage({
+    sessionId: 'codex-s2',
+    logicalDate: '2026-11-18',
+    seq: 1,
+    role: 'user',
+    text: 'first msg s2',
+    timestamp: Date.parse('2026-11-18T11:00:00+08:00'),
+    anchor: 'chat://2026-11-18#codex-s2#1',
+  })
+
+  const raw = [
+    '# 2026-11-18 日报',
+    '- 唯一简写应自动修复 [#41]',
+    '- 多会话冲突简写应剥离 [#1]',
+    '- 不存在简写应剥离 [#999]',
+    '- 合法完整锚点保留 [chat://2026-11-18#codex-s2#1]',
+  ].join('\n')
+
+  const verified = journalApi.verifyJournalAnchors(raw, '2026-11-18', store)
+  assert.equal(verified.repairedAnchors.length, 1)
+  assert.equal(verified.repairedAnchors[0].repaired, 'chat://2026-11-18#codex-s1#41')
+  assert.deepEqual(verified.unverifiedAnchors, ['#1', '#999'])
+  assert.equal(verified.markdown.includes('[chat://2026-11-18#codex-s1#41]'), true)
+  assert.equal(verified.markdown.includes('[#41]'), false)
+  assert.equal(verified.markdown.includes('[#1]'), false)
+  assert.equal(verified.markdown.includes('多会话冲突简写应剥离 [unverified]'), true)
+  assert.equal(verified.markdown.includes('[chat://2026-11-18#codex-s2#1]'), true)
 })

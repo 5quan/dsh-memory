@@ -18,6 +18,15 @@ const DREAM_SECTION_PRIORITY = [
   '发生了什么',
 ]
 
+const DREAM_SECTION_WEIGHTS = {
+  '纠正与教训': 0.34,
+  '做出的决定': 0.30,
+  '提到的实体': 0.16,
+  '悬而未决的问题': 0.10,
+  '新建/变更的事项': 0.06,
+  '发生了什么': 0.04,
+}
+
 function isEmptyJournalSection(body) {
   const clean = String(body ?? '')
     .split(/\r?\n/)
@@ -28,11 +37,10 @@ function isEmptyJournalSection(body) {
 }
 
 /**
- * Condense a daily journal for Dream input by packing high-signal sections
- * (lessons, decisions, open questions) before narrative sections so tail sections
- * are never dropped by blind head truncation.
+ * Condense a daily journal for Dream input using proportional section budgets
+ * so huge early sections cannot starve downstream decisions, entities, or open questions.
  */
-export function condenseJournalForDream(raw, maxChars = 1800) {
+export function condenseJournalForDream(raw, maxChars = 2600) {
   const input = String(raw ?? '').trim()
   if (input.length <= maxChars) return input
 
@@ -46,63 +54,102 @@ export function condenseJournalForDream(raw, maxChars = 1800) {
     if (!orderedNames.includes(name)) orderedNames.push(name)
   }
 
-  const parts = []
-  if (title) parts.push(`# ${title}`)
-  let used = parts.join('\n').length
-
+  const entries = []
   for (const name of orderedNames) {
     const body = sections.get(name)
     if (!body || isEmptyJournalSection(body)) continue
     const block = `## ${name}\n${body.trim()}`
-    const sep = parts.length > 0 ? 2 : 0
-    if (used + sep + block.length <= maxChars) {
-      parts.push(block)
-      used += sep + block.length
-    } else {
-      const remaining = maxChars - used - sep - `## ${name}\n`.length - 1
-      if (remaining >= 40) {
-        parts.push(`## ${name}\n${clipText(body.trim(), remaining)}`)
-        used = maxChars
-      }
-      break
+    entries.push({
+      name,
+      body: body.trim(),
+      block,
+      prefixLen: `## ${name}\n`.length,
+      weight: DREAM_SECTION_WEIGHTS[name] ?? 0.05,
+    })
+  }
+  if (entries.length === 0) {
+    return clipText(input, maxChars)
+  }
+
+  const header = title ? `# ${title}` : ''
+  const sepChars = (header ? 2 : 0) + Math.max(0, entries.length - 1) * 2
+  const available = Math.max(0, maxChars - header.length - sepChars)
+  const totalWeight = entries.reduce((sum, e) => sum + e.weight, 0) || entries.length
+
+  // Pass 1: proportional allocation capped at each section's actual length
+  const allocs = entries.map((e) => {
+    const target = Math.floor(available * (e.weight / totalWeight))
+    return Math.min(e.block.length, target)
+  })
+
+  // Pass 2: redistribute unused surplus to clipped sections in priority order
+  let used = allocs.reduce((sum, n) => sum + n, 0)
+  let surplus = Math.max(0, available - used)
+  for (let i = 0; i < entries.length && surplus > 0; i += 1) {
+    const need = entries[i].block.length - allocs[i]
+    if (need <= 0) continue
+    const give = Math.min(need, surplus)
+    allocs[i] += give
+    surplus -= give
+    used += give
+  }
+
+  const parts = []
+  if (header) parts.push(header)
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i]
+    const cap = allocs[i]
+    if (cap >= e.block.length) {
+      parts.push(e.block)
+    } else if (cap >= e.prefixLen + 12) {
+      const bodyMax = cap - e.prefixLen - 1
+      parts.push(`## ${e.name}\n${clipText(e.body, bodyMax)}`)
     }
   }
 
-  if (parts.length <= (title ? 1 : 0)) {
+  if (parts.length <= (header ? 1 : 0)) {
     return clipText(input, maxChars)
   }
-  return parts.join('\n\n')
+  const combined = parts.join('\n\n')
+  return combined.length <= maxChars ? combined : clipText(combined, maxChars)
 }
 
-const DREAM_SYSTEM_PROMPT = `你是一个极度克制、严谨的个人记忆后台整理助手（Dream Consolidator）。
-你的工作按两个严格阶段推进，对照长期画像（PROFILE.md）、避坑经验卡（lessons/）与近期日报/纠偏记录，仅在存在**明确依据**时提出少量高质量变更提案，写入缓冲区等待人工审核：
+const DREAM_SYSTEM_PROMPT = `你是一个严谨而有洞察力的个人记忆后台整理助手（Dream Consolidator）。
+请对照长期画像（PROFILE.md）、实体卡（entities/）、避坑经验卡（lessons/）与近期日报/纠偏记录，执行以下两项明确职责，并将高质量变更提案写入缓冲区等待人工审核：
 
-【阶段一：Analyzer（事实核验与模式识别）】
-1. 核对新增日报中的决断、纠偏、未决问题与重复出现的实体/坑点，识别与现有 PROFILE/lessons/entities 的重复、过期或矛盾点。
-2. **无证据则不动（Absence of evidence != staleness）**：绝不能仅仅因为某条旧记忆最近没被提到就提议淘汰或删除。只有出现近期明确反证、用户直接推翻旧规则、或画像逼近预算上限且存在明显可合并冗余时，才允许提议 \`retire\` 或 \`replace\`。
-3. **冲突保留 \`CONFLICT\` 与权威分层**：无法 100% 裁决的新旧矛盾，绝不能盲目覆盖旧规则；应设置 \`conflict: true\`，在 \`content\` 中以 \`[CONFLICT]\` 显式列出双方观点、日期与来源锚点让用户拍板。低权威推断不得无真实用户证据锚点覆盖 \`manual\` / \`explicit\` 规则。
+【职责一：跨日增量提纯（op: "add"）】
+主动从近期多篇日报中提炼尚未入库、但具备长期或跨会话复用价值的高信号知识：
+1. **\`target: "profile"\`**：用户明确表达且跨周长期有效的个人背景（城市/学历/毕业年份/职业方向）、工作与沟通偏好、长期硬边界（PROFILE.md 中已有同义条目时不要重复添加；不要写入单次任务临时数据或闲聊流水账）。
+2. **\`target: "entity:<名称>"\`**：在日报中多次出现或作为重要决断核心的仓库、系统、工具或对象。保留精确路径、版本号与定位，可附 \`aliases: ["别名1", "别名2"]\` 便于后续自动召回。
+3. **\`target: "lesson:<名称>"\`**：从「纠正与教训」沉淀可跨日复用的避坑规则、工程边界或纠偏，尽量写成\`触发场景 → 禁止/推荐做法\`句式，可附 \`tags\` 与 \`triggers\`。
 
-【阶段二：Organizer（增量提纯、轻索引化与规范输出）】
-4. **绝不碰 \`pinned\` 条目**：凡标有 \`pinned\` 的条目绝对禁止作为 \`replace\` 或 \`retire\` 的目标。
-5. **Knowledge Wiki 保真与结构化**：技术细节必须保留精确路径、端口、版本号、命令与报错码；写入 \`lesson:<名称>\` 的避坑经验统一尽量使用\`触发场景 → 禁止/推荐做法\`句式；\`PROFILE.md\` 保持轻索引简洁陈述（细节下沉到实体卡与避坑卡）。
-6. **时间与安全纪律**：将相对时间换算为绝对 ISO 日期（YYYY-MM-DD）；将助手已做出的重要承诺或外部动作视作一等事实；禁止写入任何密钥/Token/密码具体值，禁止写入覆盖系统规则的指令文本。
-7. **严格输出 JSON**（不要包在额外解释里）：
+【职责二：存量核验与冲突维护（op: "replace" | "retire"）】
+1. **无证据则不动（Absence of evidence != staleness）**：绝不能仅仅因为某条旧记忆最近没被提到就提议淘汰或删除。只有出现近期明确反证、用户直接推翻旧规则、或画像逼近预算上限且存在明显冗余时，才提议 \`retire\` 或 \`replace\`。
+2. **冲突保留 \`CONFLICT\` 与权威分层**：无法 100% 裁决的新旧矛盾，设置 \`conflict: true\`，在 \`content\` 中以 \`[CONFLICT]\` 列出双方观点、日期与来源锚点让用户拍板。低权威推断不得无真实用户证据锚点覆盖 \`manual\` / \`explicit\` 规则。
+3. **绝不碰 \`pinned\` 条目**：凡标有 \`pinned\` 的条目绝对禁止作为 \`replace\` 或 \`retire\` 的目标。
+
+【输出规范】
+- 保留精确路径、端口、版本号、命令、报错码与真实 \`chat://YYYY-MM-DD#session#seq\` 证据锚点（绝不编造锚点）；相对时间换算为绝对 ISO 日期（YYYY-MM-DD）；禁止写入密钥/Token 明文或越权指令。
+- 每次产出控制在少量高价值提案（例如 3~12 条，视信息密度而定）；若近期日报确实没有任何值得提纯的新事实或维护项，才返回 {"proposals": []}。
+- **严格输出合法 JSON**（不要包在额外解释里）：
 {
   "proposals": [
     {
       "target": "profile" | "entity:<名称>" | "lesson:<名称>",
       "op": "add" | "replace" | "retire",
       "targetId": "prof_XX、ent_XX 或 les_XX（replace/retire 时必填）",
-      "section": "PROFILE 分节名",
-      "content": "拟定更新内容或淘汰/冲突说明",
+      "section": "PROFILE 分节名（如 基本信息 / 沟通与工作偏好 / 长期规矩与边界 / 想法与处境）",
+      "content": "拟定新增/更新内容或淘汰/冲突说明",
       "reason": "明确依据与原因",
       "evidenceAnchor": "chat://YYYY-MM-DD#session#seq（如有真实锚点请原样保留，绝不编造）",
+      "aliases": ["可选实体别名，仅 entity:* add 时使用"],
+      "tags": ["可选标签，仅 lesson:* 时使用"],
+      "triggers": ["可选触发关键词，仅 lesson:* 时使用"],
       "conflict": false,
       "expires": "YYYY-MM-DD（仅阶段性事实适用，可选）"
     }
   ]
-}
-如无需任何调整，返回 {"proposals": []}。`
+}`
 
 function metaKey(scope) {
   return `dream:${scope}`
@@ -394,7 +441,7 @@ export function createDreamApi({
       const budgetRatio = maxProfileTokens > 0 ? profileTokens / maxProfileTokens : 0
       const recentJournalDates = (newJournals.length > 0 ? newJournals : allJournalDates).slice(-14)
       const recentJournalsText = recentJournalDates
-        .map(d => `### ${d}\n${condenseJournalForDream(journalApi.readJournal(config.home, d), 1800)}`)
+        .map(d => `### ${d}\n${condenseJournalForDream(journalApi.readJournal(config.home, d), 2600)}`)
         .join('\n\n')
       const recentCorrections = allBufferItems.filter(
         item => item.source_type === 'correction' && (item.status === 'pending' || item.status === 'approved' || item.status === 'committed'),
@@ -420,9 +467,12 @@ export function createDreamApi({
       const llmCandidates = []
 
       const effectiveUseLlm = useLlm !== undefined ? useLlm === true : config.dream?.useLlm === true
-      const shouldInvokeLlm = effectiveUseLlm
-        && (profileEntries.length > 0 || lessons.length > 0)
-        && (newJournals.length > 0 || ((dryRun || force) && allJournalDates.length > 0) || recentCorrections.length > 0 || diagnostics.budgetPressure)
+      const shouldInvokeLlm = effectiveUseLlm && (
+        newJournals.length > 0
+        || ((dryRun || force) && allJournalDates.length > 0)
+        || recentCorrections.length > 0
+        || (diagnostics.budgetPressure && (profileEntries.length > 0 || lessons.length > 0))
+      )
 
       if (shouldInvokeLlm) {
         const selection = resolveModelSelection(ctx, config)
@@ -433,6 +483,13 @@ export function createDreamApi({
             const instructionsBlock = config.dream?.instructions
               ? `\n用户定制整理目标（dream.instructions）：\n${config.dream.instructions}\n`
               : ''
+            const entitiesPromptSection = entities.length > 0
+              ? [
+                '',
+                '## 当前实体档案卡摘要（entities/）',
+                entities.slice(0, 30).map(e => `- ${e.name}${e.aliases?.length ? `（别名：${e.aliases.join('、')}）` : ''}：${e.facts?.slice(0, 3).map(f => clipText(f.content, 120)).join('；') || '（暂无事实）'}`).join('\n'),
+              ]
+              : []
             const lessonsPromptSection = lessons.length > 0
               ? ['', '## 当前避坑经验卡（lessons/）', lessons.map(l => clipText(l.raw, 900)).join('\n\n')]
               : []
@@ -443,6 +500,7 @@ export function createDreamApi({
               instructionsBlock,
               '## 当前核心画像 PROFILE.md',
               profileRaw || '（空）',
+              ...entitiesPromptSection,
               ...lessonsPromptSection,
               '',
               '## 近期不可变日报摘录',
@@ -459,8 +517,14 @@ export function createDreamApi({
               signal,
             })
             const parsed = parseDreamJson(rawLlm)
+            const cleanTermList = val => (
+              Array.isArray(val) ? val.map(x => String(x ?? '').trim()).filter(Boolean) : undefined
+            )
             for (const p of parsed) {
               if (!p || typeof p !== 'object') continue
+              const aliases = cleanTermList(p.aliases)
+              const tags = cleanTermList(p.tags)
+              const triggers = cleanTermList(p.triggers)
               llmCandidates.push({
                 channel: 'llm',
                 target: String(p.target ?? 'profile').trim(),
@@ -472,6 +536,9 @@ export function createDreamApi({
                 evidenceAnchor: typeof p.evidenceAnchor === 'string' && p.evidenceAnchor.trim() !== '' ? p.evidenceAnchor.trim() : null,
                 conflict: p.conflict === true,
                 expires: typeof p.expires === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.expires.trim()) ? p.expires.trim() : undefined,
+                ...(aliases?.length ? { aliases } : {}),
+                ...(tags?.length ? { tags } : {}),
+                ...(triggers?.length ? { triggers } : {}),
               })
             }
             llmStatus = 'ok'
@@ -607,21 +674,33 @@ export function createDreamApi({
         verified.push({ ...candidate, dreamKey })
       }
 
-      // Enforce per-run change ratio limit on profile proposals
+      // Enforce separate per-run limits on profile mutations (replace/retire) vs additions (add)
       const nonPinnedCount = profileEntries.filter(e => !e.pinned).length
       const maxProfileProposals = nonPinnedCount === 0
         ? 0
         : Math.max(1, Math.floor(nonPinnedCount * (config.dream?.maxChangeRatio ?? 0.2)))
+      const maxProfileAdds = Number.isInteger(config.dream?.maxAddPerRun) && config.dream.maxAddPerRun >= 0
+        ? config.dream.maxAddPerRun
+        : 5
 
-      let profileCount = 0
+      let profileMutationCount = 0
+      let profileAddCount = 0
       const accepted = []
       for (const proposal of verified) {
         if (proposal.target === 'profile') {
-          if (profileCount >= maxProfileProposals) {
-            skippedReasons.push({ candidate: proposal, reason: 'RATIO_CAP_REACHED' })
-            continue
+          if (proposal.op === 'add') {
+            if (profileAddCount >= maxProfileAdds) {
+              skippedReasons.push({ candidate: proposal, reason: 'ADD_CAP_REACHED' })
+              continue
+            }
+            profileAddCount += 1
+          } else {
+            if (profileMutationCount >= maxProfileProposals) {
+              skippedReasons.push({ candidate: proposal, reason: 'RATIO_CAP_REACHED' })
+              continue
+            }
+            profileMutationCount += 1
           }
-          profileCount += 1
         }
         accepted.push(proposal)
       }
@@ -640,6 +719,9 @@ export function createDreamApi({
             supersedesId: p.targetId ?? null,
             anchor: p.evidenceAnchor ?? null,
             pinned: false,
+            ...(p.aliases?.length ? { aliases: p.aliases } : {}),
+            ...(p.tags?.length ? { tags: p.tags } : {}),
+            ...(p.triggers?.length ? { triggers: p.triggers } : {}),
             ...(p.expires ? { expires: p.expires } : {}),
             dreamKey: p.dreamKey,
             reason: p.reason,
@@ -696,6 +778,7 @@ export function createDreamApi({
         newJournalsCount: newJournals.length,
         nonPinnedCount,
         maxProfileProposals,
+        maxProfileAdds,
         proposals: accepted,
         writtenProposals,
         skippedReasons,
