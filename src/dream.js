@@ -117,20 +117,20 @@ export function condenseJournalForDream(raw, maxChars = 2600) {
 const DREAM_SYSTEM_PROMPT = `你是一个严谨而有洞察力的个人记忆后台整理助手（Dream Consolidator）。
 请对照长期画像（PROFILE.md）、实体卡（entities/）、避坑经验卡（lessons/）与近期日报/纠偏记录，执行以下两项明确职责，并将高质量变更提案写入缓冲区等待人工审核：
 
-【职责一：跨日增量提纯（op: "add"）】
-主动从近期多篇日报中提炼尚未入库、但具备长期或跨会话复用价值的高信号知识：
-1. **\`target: "profile"\`**：用户明确表达且跨周长期有效的个人背景（城市/学历/毕业年份/职业方向）、工作与沟通偏好、长期硬边界（PROFILE.md 中已有同义条目时不要重复添加；不要写入单次任务临时数据或闲聊流水账）。
-2. **\`target: "entity:<名称>"\`**：在日报中多次出现或作为重要决断核心的仓库、系统、工具或对象。保留精确路径、版本号与定位，可附 \`aliases: ["别名1", "别名2"]\` 便于后续自动召回。
-3. **\`target: "lesson:<名称>"\`**：从「纠正与教训」沉淀可跨日复用的避坑规则、工程边界或纠偏，尽量写成\`触发场景 → 禁止/推荐做法\`句式，可附 \`tags\` 与 \`triggers\`。
+【职责一：每日/跨日增量提纯（op: "add"）】
+主动从最新日报或近期多篇日报中提炼尚未入库、但具备长期或跨会话复用价值的高信号知识：
+1. **\`target: "profile"\`**：用户明确表达且跨周长期有效的个人背景（城市/学历/毕业年份/职业方向）、工作与沟通偏好、长期硬边界（\`PROFILE.md\` 已有同义条目、\`当前缓冲区待审 Dream 提案\`已有同义建议、或\`冷却期内已驳回提案\`明确拒绝过的方向，均不要重复提案；不要写入单次任务临时数据或闲聊流水账）。
+2. **\`target: "entity:<名称>"\`**：在日报中重要或多次出现的仓库、系统、工具或对象。保留精确路径、版本号与定位，可附 \`aliases: ["别名1", "别名2"]\` 便于后续自动召回；已存在同名实体的同义事实不要重复 \`add\`。
+3. **\`target: "lesson:<名称>"\`**：从「纠正与教训」沉淀可跨日复用的避坑规则、工程边界或纠偏，尽量写成\`触发场景 → 禁止/推荐做法\`句式，可附 \`tags\` 与 \`triggers\`；已存在于 \`lessons/\` 的同义条目不要重复 \`add\`。
 
 【职责二：存量核验与冲突维护（op: "replace" | "retire"）】
 1. **无证据则不动（Absence of evidence != staleness）**：绝不能仅仅因为某条旧记忆最近没被提到就提议淘汰或删除。只有出现近期明确反证、用户直接推翻旧规则、或画像逼近预算上限且存在明显冗余时，才提议 \`retire\` 或 \`replace\`。
-2. **冲突保留 \`CONFLICT\` 与权威分层**：无法 100% 裁决的新旧矛盾，设置 \`conflict: true\`，在 \`content\` 中以 \`[CONFLICT]\` 列出双方观点、日期与来源锚点让用户拍板。低权威推断不得无真实用户证据锚点覆盖 \`manual\` / \`explicit\` 规则。
-3. **绝不碰 \`pinned\` 条目**：凡标有 \`pinned\` 的条目绝对禁止作为 \`replace\` 或 \`retire\` 的目标。
+2. **精确引用目标 ID 与权威分层**：无法 100% 裁决的新旧矛盾，设置 \`conflict: true\`，在 \`content\` 中以 \`[CONFLICT]\` 列出双方观点、日期与来源锚点让用户拍板。低权威推断不得无真实用户证据锚点覆盖 \`manual\` / \`explicit\` 规则。对 \`entity:*\` 执行 \`replace\` / \`retire\` 时，\`targetId\` 必须填写下方实体摘要中标注的精确 \`ent_XX\` ID。
+3. **绝不碰 \`pinned\` 条目**：凡标有 \`pinned\` 的条目（无论是 \`PROFILE.md\`、\`entities/\` 还是 \`lessons/\`）绝对禁止作为 \`replace\` 或 \`retire\` 的目标。
 
 【输出规范】
 - 保留精确路径、端口、版本号、命令、报错码与真实 \`chat://YYYY-MM-DD#session#seq\` 证据锚点（绝不编造锚点）；相对时间换算为绝对 ISO 日期（YYYY-MM-DD）；禁止写入密钥/Token 明文或越权指令。
-- 每次产出控制在少量高价值提案（例如 3~12 条，视信息密度而定）；若近期日报确实没有任何值得提纯的新事实或维护项，才返回 {"proposals": []}。
+- 单日日常整理通常产出 0~6 条高价值提案，多日积累视信息密度产出 0~12 条；若近期日报仅是普通过程流水、没有值得长期沉淀的新事实或维护项，必须直接返回 {"proposals": []}，切忌为凑数硬挤低价值或重复提案。
 - **严格输出合法 JSON**（不要包在额外解释里）：
 {
   "proposals": [
@@ -150,6 +150,19 @@ const DREAM_SYSTEM_PROMPT = `你是一个严谨而有洞察力的个人记忆后
     }
   ]
 }`
+
+function parseIsoDateUtcMs(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr ?? '').trim())
+  if (!m) return null
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+}
+
+function daysBetweenLogicalDates(fromDate, toDate) {
+  const a = parseIsoDateUtcMs(fromDate)
+  const b = parseIsoDateUtcMs(toDate)
+  if (a === null || b === null) return null
+  return Math.round((b - a) / 86_400_000)
+}
 
 function metaKey(scope) {
   return `dream:${scope}`
@@ -219,9 +232,20 @@ export function createDreamApi({
     if (!isIdle) return false
     const todayDate = currentLogicalDate()
     const meta = store.getMeta(metaKey(scope))
-    if (meta?.lastSuccessAt != null) {
-      const elapsedDays = (clock.now() - meta.lastSuccessAt) / 86_400_000
-      if (elapsedDays < config.dream.intervalDays) return false
+    const intervalHours = config.dream?.intervalHours ?? 0
+    if (intervalHours > 0) {
+      if (meta?.lastSuccessAt != null) {
+        const elapsedHours = (clock.now() - meta.lastSuccessAt) / 3_600_000
+        if (elapsedHours < intervalHours) return false
+      }
+    } else {
+      const dayGap = meta?.lastLogicalDate ? daysBetweenLogicalDates(meta.lastLogicalDate, todayDate) : null
+      if (dayGap !== null) {
+        if (dayGap < config.dream.intervalDays) return false
+      } else if (meta?.lastSuccessAt != null) {
+        const elapsedDays = (clock.now() - meta.lastSuccessAt) / 86_400_000
+        if (elapsedDays < config.dream.intervalDays) return false
+      }
     }
     const newJournals = listNewJournalsSince(meta, todayDate)
     return newJournals.length >= config.dream.minNewJournals
@@ -436,12 +460,27 @@ export function createDreamApi({
       const allBufferItems = bufferApi.listItems({ scope })
 
       // Stage 2: Gather
+      const nowMs = clock.now()
+      const cooldownMs = (config.dream?.rejectCooldownDays ?? 30) * 86_400_000
+      const openDreamItems = allBufferItems.filter(
+        item => item.source_type === 'dream' && (item.status === 'pending' || item.status === 'approved'),
+      )
+      const rejectedDreamItems = allBufferItems.filter(
+        item => item.source_type === 'dream' && item.status === 'rejected',
+      )
+      const activeRejectedDreamItems = rejectedDreamItems.filter((item) => {
+        const rejectedAt = Date.parse(item.updated_at || item.created_at || '')
+        return Number.isFinite(rejectedAt) && (nowMs - rejectedAt < cooldownMs)
+      })
+
       const profileTokens = estimateTokens(profileRaw)
       const maxProfileTokens = config.sections.profile.maxTokens
       const budgetRatio = maxProfileTokens > 0 ? profileTokens / maxProfileTokens : 0
-      const recentJournalDates = (newJournals.length > 0 ? newJournals : allJournalDates).slice(-14)
+      const maxJournalsPerRun = config.dream?.maxJournalsPerRun ?? 7
+      const maxJournalChars = config.dream?.maxJournalChars ?? 8000
+      const recentJournalDates = (newJournals.length > 0 ? newJournals : allJournalDates).slice(-maxJournalsPerRun)
       const recentJournalsText = recentJournalDates
-        .map(d => `### ${d}\n${condenseJournalForDream(journalApi.readJournal(config.home, d), 2600)}`)
+        .map(d => `### ${d}\n${condenseJournalForDream(journalApi.readJournal(config.home, d), maxJournalChars)}`)
         .join('\n\n')
       const recentCorrections = allBufferItems.filter(
         item => item.source_type === 'correction' && (item.status === 'pending' || item.status === 'approved' || item.status === 'committed'),
@@ -487,11 +526,31 @@ export function createDreamApi({
               ? [
                 '',
                 '## 当前实体档案卡摘要（entities/）',
-                entities.slice(0, 30).map(e => `- ${e.name}${e.aliases?.length ? `（别名：${e.aliases.join('、')}）` : ''}：${e.facts?.slice(0, 3).map(f => clipText(f.content, 120)).join('；') || '（暂无事实）'}`).join('\n'),
+                entities.slice(0, 40).map((e) => {
+                  const facts = (e.facts ?? []).filter(f => !f?.rawOnly).slice(0, 10)
+                  const factSummary = facts.length > 0
+                    ? facts.map(f => `[${f.id || 'no-id'}${f.pinned ? ' | pinned' : ''}] ${clipText(f.content, 180)}`).join('；')
+                    : '（暂无事实）'
+                  return `- ${e.name}${e.aliases?.length ? `（别名：${e.aliases.join('、')}）` : ''}：${factSummary}`
+                }).join('\n'),
               ]
               : []
             const lessonsPromptSection = lessons.length > 0
-              ? ['', '## 当前避坑经验卡（lessons/）', lessons.map(l => clipText(l.raw, 900)).join('\n\n')]
+              ? ['', '## 当前避坑经验卡（lessons/）', lessons.slice(0, 30).map(l => clipText(l.raw, 1200)).join('\n\n')]
+              : []
+            const openDreamPromptSection = openDreamItems.length > 0
+              ? [
+                '',
+                '## 当前缓冲区待审 Dream 提案（勿重复生成同义建议）',
+                openDreamItems.slice(-25).map(item => `- (${item.op} -> ${item.target}${item.supersedes_id ? `:${item.supersedes_id}` : ''}) ${clipText(item.content, 160)}`).join('\n'),
+              ]
+              : []
+            const rejectedDreamPromptSection = activeRejectedDreamItems.length > 0
+              ? [
+                '',
+                '## 冷却期内已驳回提案（用户明确拒绝，勿换词重复提议）',
+                activeRejectedDreamItems.slice(-20).map(item => `- (${item.op} -> ${item.target}${item.supersedes_id ? `:${item.supersedes_id}` : ''}) ${clipText(item.content, 140)}${item.last_reason ? `（驳回原因：${clipText(item.last_reason, 60)}）` : ''}`).join('\n'),
+              ]
               : []
             const prompt = [
               `当前逻辑日期：${todayDate}`,
@@ -502,6 +561,8 @@ export function createDreamApi({
               profileRaw || '（空）',
               ...entitiesPromptSection,
               ...lessonsPromptSection,
+              ...openDreamPromptSection,
+              ...rejectedDreamPromptSection,
               '',
               '## 近期不可变日报摘录',
               recentJournalsText || '（无新增日报）',
@@ -555,15 +616,28 @@ export function createDreamApi({
       const skippedReasons = []
       const verified = []
       const seenKeysThisRun = new Set()
-      const cooldownMs = (config.dream?.rejectCooldownDays ?? 30) * 86_400_000
-      const nowMs = clock.now()
 
-      const openDreamItems = allBufferItems.filter(
-        item => item.source_type === 'dream' && (item.status === 'pending' || item.status === 'approved'),
+      const existingProfileHashes = new Set(
+        profileEntries.map(e => normalizeContentForHash(e.content)).filter(Boolean),
       )
-      const rejectedDreamItems = allBufferItems.filter(
-        item => item.source_type === 'dream' && item.status === 'rejected',
-      )
+      const findEntityCard = (entName) => {
+        const slug = slugifyName(entName, 'ent')
+        return entities.find(e => (
+          e.name === entName
+          || e.slug === entName
+          || e.name.toLowerCase() === entName.toLowerCase()
+          || e.slug === slug
+        ))
+      }
+      const findLessonCard = (lessonName) => {
+        const targetSlug = slugifyName(lessonName, 'les')
+        return lessons.find(l => (
+          l.name === lessonName
+          || l.slug === lessonName
+          || l.name.toLowerCase() === lessonName.toLowerCase()
+          || l.slug === targetSlug
+        ))
+      }
 
       const isValidDreamTarget = (t) => (
         t === 'profile'
@@ -603,6 +677,30 @@ export function createDreamApi({
         if (config?.guard?.blockPromptInjection !== false && detectPromptInjection(content).detected) {
           skippedReasons.push({ candidate, reason: 'INJECTION_DETECTED' })
           continue
+        }
+
+        if (op === 'add') {
+          const normHash = normalizeContentForHash(content)
+          if (normHash) {
+            if (target === 'profile' && existingProfileHashes.has(normHash)) {
+              skippedReasons.push({ candidate, reason: 'ALREADY_IN_PROFILE' })
+              continue
+            }
+            if (target.startsWith('entity:')) {
+              const ent = findEntityCard(target.slice('entity:'.length).trim())
+              if (ent?.facts?.some(f => !f?.rawOnly && normalizeContentForHash(f.content) === normHash)) {
+                skippedReasons.push({ candidate, reason: 'ALREADY_IN_ENTITY' })
+                continue
+              }
+            }
+            if (target.startsWith('lesson:')) {
+              const lesson = findLessonCard(target.slice('lesson:'.length).trim())
+              if (lesson?.entries?.some(e => !e?.rawOnly && normalizeContentForHash(e.content) === normHash)) {
+                skippedReasons.push({ candidate, reason: 'ALREADY_IN_LESSON' })
+                continue
+              }
+            }
+          }
         }
 
         if (target === 'profile' && (op === 'replace' || op === 'retire')) {
@@ -758,6 +856,8 @@ export function createDreamApi({
               lastSuccessAt: clock.now(),
               lastLogicalDate: todayDate,
               lastProcessedJournalDate: latestJournal,
+              lastLlmStatus: llmStatus,
+              lastNewJournalsCount: newJournals.length,
               totalRuns: (meta?.totalRuns ?? 0) + 1,
               lastProposalCount: writtenProposals.length,
             },
@@ -776,6 +876,13 @@ export function createDreamApi({
         degraded,
         ...(llmError ? { llmError } : {}),
         newJournalsCount: newJournals.length,
+        maxJournalChars,
+        maxJournalsPerRun,
+        schedule: {
+          intervalHours: config.dream?.intervalHours ?? 0,
+          intervalDays: config.dream?.intervalDays ?? 1,
+          minNewJournals: config.dream?.minNewJournals ?? 1,
+        },
         nonPinnedCount,
         maxProfileProposals,
         maxProfileAdds,

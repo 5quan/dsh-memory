@@ -19,22 +19,24 @@ test('public Cordis service dshMemory and dsh-memory/day-rolled-over contract wo
 
   // Minimal DSH host services (zero ds-bot dependency)
   root.provide('llm', {
-    async* stream() {
-      const text = [
-        '# 2026-11-22 日报',
-        '## 发生了什么',
-        '- [chat://2026-11-22#main#1] 完成服务契约联调。',
-        '## 做出的决定',
-        '- [chat://2026-11-22#main#1] 上层 Bot 通过 dshMemory 服务单向绑定记忆插件。',
-        '## 新建/变更的事项',
-        '- （无）',
-        '## 纠正与教训',
-        '- （无）',
-        '## 悬而未决的问题',
-        '- 待上层接入统一晨报。',
-        '## 提到的实体',
-        '- 服务器A',
-      ].join('\n')
+    async* stream(req) {
+      const text = req?.system?.includes('Dream Consolidator')
+        ? JSON.stringify({ proposals: [] })
+        : [
+          '# 2026-11-22 日报',
+          '## 发生了什么',
+          '- [chat://2026-11-22#main#1] 完成服务契约联调。',
+          '## 做出的决定',
+          '- [chat://2026-11-22#main#1] 上层 Bot 通过 dshMemory 服务单向绑定记忆插件。',
+          '## 新建/变更的事项',
+          '- （无）',
+          '## 纠正与教训',
+          '- （无）',
+          '## 悬而未决的问题',
+          '- 待上层接入统一晨报。',
+          '## 提到的实体',
+          '- 服务器A',
+        ].join('\n')
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text }
       yield { type: 'block-end', index: 0, block: { type: 'text', text } }

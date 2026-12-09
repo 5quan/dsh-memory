@@ -1149,7 +1149,7 @@ export function createToolsApi({
       description: 'Manually trigger M4 Dream background consolidation (rule + optional LLM pass) to queue dedup, expiry, or conflict proposals into buffer without silently mutating PROFILE.md.',
       parameters: {
         dryRun: { type: 'boolean', description: 'If true, preview proposals without writing to buffer or advancing Dream watermark.' },
-        useLlm: { type: 'boolean', description: 'Whether to run semantic LLM pass alongside rules (defaults to config.dream.useLlm, which is false by default).' },
+        useLlm: { type: 'boolean', description: 'Whether to run semantic LLM pass alongside rules (defaults to config.dream.useLlm, which is true by default).' },
         scope: { type: 'string', description: 'Optional memory scope (default current session scope).' },
       },
       output: stringOutput,
@@ -1179,7 +1179,7 @@ export function createToolsApi({
         }
         const header = [
           `Dream ${dryRun ? 'dry-run' : 'completed'} for ${res.todayDate} (scope=${res.scope}, llm=${res.llmStatus}${res.degraded ? ', degraded/watermark-held' : ''}):`,
-          `Accepted proposals: ${res.proposals.length} (written=${res.writtenProposals.length}, profile cap=${res.maxProfileProposals} across ${res.nonPinnedCount} non-pinned entries).`,
+          `Accepted proposals: ${res.proposals.length} (written=${res.writtenProposals.length}, profile cap=${res.maxProfileProposals}, add cap=${res.maxProfileAdds} across ${res.nonPinnedCount} non-pinned entries).`,
         ]
         if (res.proposals.length > 0) {
           header.push(

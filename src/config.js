@@ -70,11 +70,14 @@ export const Config = z.object({
   }).description('轻量纠偏自动捕获'),
   dream: z.object({
     enabled: z.boolean().default(true).volatile().description('是否启用后台 Dream 整理（关闭后自动做梦完全停用）'),
-    useLlm: z.boolean().default(false).volatile().description('做梦时是否启用 LLM 语义整理（默认关闭，仅运行确定性规则层）'),
-    intervalDays: z.number().step(1).min(1).default(7).volatile().description('自动做梦所需的最小间隔天数'),
-    minNewJournals: z.number().step(1).min(0).default(3).volatile().description('自动做梦所需累计新增日报数量阈值'),
+    useLlm: z.boolean().default(true).volatile().description('做梦时是否启用 LLM 语义整理（默认开启；无可用模型时自动降级为纯规则层）'),
+    intervalHours: z.number().step(1).min(0).default(0).volatile().description('按小时做梦间隔（0 表示按逻辑日 intervalDays 调度；>0 时按小时频率覆盖，如 1=每小时、6=每 6 小时）'),
+    intervalDays: z.number().step(1).min(1).default(1).volatile().description('自动做梦的最小逻辑日间隔（默认 1=每天一次；仅在 intervalHours=0 时生效）'),
+    minNewJournals: z.number().step(1).min(0).default(1).volatile().description('自动做梦所需累计新增日报数量阈值（默认 1=有新日报即触发）'),
     maxChangeRatio: z.number().min(0).max(1).step(0.05).default(0.2).volatile().description('单次做梦对非锁定画像条目的最大修改/淘汰比例'),
     maxAddPerRun: z.number().step(1).min(0).default(5).volatile().description('单次做梦允许向 PROFILE.md 新增（add）条目的最大提案数（独立于存量修改比例上限）'),
+    maxJournalChars: z.number().step(500).min(1000).max(32_000).default(8000).volatile().description('单篇日报送入 Dream 的字符预算上限（按分节权重分配）'),
+    maxJournalsPerRun: z.number().step(1).min(1).max(30).default(7).volatile().description('单次 Dream 最多纳入的近期日报篇数'),
     rejectCooldownDays: z.number().step(1).min(0).default(30).volatile().description('用户驳回某 Dream 提案后的免重提冷却天数'),
     instructions: z.string().default('').volatile().description('可选自然语言做梦整理目标（告知关注重点）'),
     llm: z.object({
@@ -315,9 +318,10 @@ export function normalizeConfig(raw = {}) {
   defineLiveField(config.digest.llm, 'model', rawDigestLlm.model, optionalNonEmptyString)
 
   defineLiveField(config.dream, 'enabled', rawDream.enabled, v => boolOr(v, true))
-  defineLiveField(config.dream, 'useLlm', rawDream.useLlm, v => boolOr(v, false))
-  defineLiveField(config.dream, 'intervalDays', rawDream.intervalDays, v => positiveInt(v, 7))
-  defineLiveField(config.dream, 'minNewJournals', rawDream.minNewJournals, v => nonNegativeInt(v, 3))
+  defineLiveField(config.dream, 'useLlm', rawDream.useLlm, v => boolOr(v, true))
+  defineLiveField(config.dream, 'intervalHours', rawDream.intervalHours, v => nonNegativeInt(v, 0))
+  defineLiveField(config.dream, 'intervalDays', rawDream.intervalDays, v => positiveInt(v, 1))
+  defineLiveField(config.dream, 'minNewJournals', rawDream.minNewJournals, v => nonNegativeInt(v, 1))
   defineLiveField(
     config.dream,
     'maxChangeRatio',
@@ -325,6 +329,14 @@ export function normalizeConfig(raw = {}) {
     v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.2),
   )
   defineLiveField(config.dream, 'maxAddPerRun', rawDream.maxAddPerRun, v => nonNegativeInt(v, 5))
+  defineLiveField(config.dream, 'maxJournalChars', rawDream.maxJournalChars, v => {
+    const n = positiveInt(v, 8000)
+    return Math.min(Math.max(n, 1000), 32_000)
+  })
+  defineLiveField(config.dream, 'maxJournalsPerRun', rawDream.maxJournalsPerRun, v => {
+    const n = positiveInt(v, 7)
+    return Math.min(Math.max(n, 1), 30)
+  })
   defineLiveField(config.dream, 'rejectCooldownDays', rawDream.rejectCooldownDays, v => nonNegativeInt(v, 30))
   defineLiveField(config.dream, 'instructions', rawDream.instructions, v => trimmedString(v, ''))
   config.dream.llm = {}
@@ -385,10 +397,13 @@ export function snapshotLiveConfig(config) {
     dream: {
       enabled: config.dream.enabled,
       useLlm: config.dream.useLlm,
+      intervalHours: config.dream.intervalHours,
       intervalDays: config.dream.intervalDays,
       minNewJournals: config.dream.minNewJournals,
       maxChangeRatio: config.dream.maxChangeRatio,
       maxAddPerRun: config.dream.maxAddPerRun,
+      maxJournalChars: config.dream.maxJournalChars,
+      maxJournalsPerRun: config.dream.maxJournalsPerRun,
       rejectCooldownDays: config.dream.rejectCooldownDays,
       instructions: config.dream.instructions,
       llm: {

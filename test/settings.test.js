@@ -10,7 +10,7 @@ import { Config, normalizeConfig, snapshotLiveConfig } from '../src/config.js'
 import { resolveModelSelection } from '../src/digest.js'
 import * as profileApi from '../src/profile.js'
 
-test('Schemastery Config defines volatile live switches with safe defaults (dream.useLlm and ingest.injectSubagentContext default false)', () => {
+test('Schemastery Config defines volatile live switches with safe daily Dream defaults and opt-in subagent injection', () => {
   const parsed = Config({})
   assert.equal(isVolatile(parsed.defaultMode), true)
   assert.equal(isVolatile(parsed.ingest.injectSubagentContext), true)
@@ -18,6 +18,11 @@ test('Schemastery Config defines volatile live switches with safe defaults (drea
   assert.equal(isVolatile(parsed.digest.llm.model), true)
   assert.equal(isVolatile(parsed.dream.enabled), true)
   assert.equal(isVolatile(parsed.dream.useLlm), true)
+  assert.equal(isVolatile(parsed.dream.intervalHours), true)
+  assert.equal(isVolatile(parsed.dream.intervalDays), true)
+  assert.equal(isVolatile(parsed.dream.minNewJournals), true)
+  assert.equal(isVolatile(parsed.dream.maxJournalChars), true)
+  assert.equal(isVolatile(parsed.dream.maxJournalsPerRun), true)
   assert.equal(isVolatile(parsed.dream.llm.provider), true)
   assert.equal(isVolatile(parsed.dream.llm.model), true)
   assert.equal(isVolatile(parsed.sections.profile.enabled), true)
@@ -26,7 +31,12 @@ test('Schemastery Config defines volatile live switches with safe defaults (drea
   assert.equal(parsed.defaultMode.get(), 'full')
   assert.equal(parsed.ingest.injectSubagentContext.get(), false)
   assert.equal(parsed.dream.enabled.get(), true)
-  assert.equal(parsed.dream.useLlm.get(), false)
+  assert.equal(parsed.dream.useLlm.get(), true)
+  assert.equal(parsed.dream.intervalHours.get(), 0)
+  assert.equal(parsed.dream.intervalDays.get(), 1)
+  assert.equal(parsed.dream.minNewJournals.get(), 1)
+  assert.equal(parsed.dream.maxJournalChars.get(), 8000)
+  assert.equal(parsed.dream.maxJournalsPerRun.get(), 7)
 
   const normalized = normalizeConfig(parsed)
   assert.equal(normalized.defaultMode, 'full')
@@ -34,7 +44,12 @@ test('Schemastery Config defines volatile live switches with safe defaults (drea
   assert.equal(normalized.digest.llm.provider, undefined)
   assert.equal(normalized.digest.llm.model, undefined)
   assert.equal(normalized.dream.enabled, true)
-  assert.equal(normalized.dream.useLlm, false)
+  assert.equal(normalized.dream.useLlm, true)
+  assert.equal(normalized.dream.intervalHours, 0)
+  assert.equal(normalized.dream.intervalDays, 1)
+  assert.equal(normalized.dream.minNewJournals, 1)
+  assert.equal(normalized.dream.maxJournalChars, 8000)
+  assert.equal(normalized.dream.maxJournalsPerRun, 7)
   assert.equal(normalized.dream.llm.provider, undefined)
   assert.equal(normalized.dream.llm.model, undefined)
   assert.equal(normalized.llm.provider, undefined)
@@ -110,7 +125,9 @@ test('live volatile updates hot-reload switches in real Cordis without breaking 
 
   const svc = root.get(dshMemoryPlugin.SERVICE_NAME)
   assert.ok(svc)
-  assert.equal(svc.getSettingsSnapshot().dream.useLlm, false)
+  assert.equal(svc.getSettingsSnapshot().dream.useLlm, true)
+  assert.equal(svc.getSettingsSnapshot().dream.intervalHours, 0)
+  assert.equal(svc.getSettingsSnapshot().dream.intervalDays, 1)
 
   // Seed journal & lesson card
   await rt.journalApi.writeJournalAtomic(dir, '2026-11-22', '# 2026-11-22 日报\n## 发生了什么\n- 联调测试\n')
@@ -122,17 +139,32 @@ test('live volatile updates hot-reload switches in real Cordis without breaking 
     source: 'manual',
   })
 
-  // 1. Dream default useLlm=false -> skips LLM; flipping dream.useLlm -> true live runs LLM
+  // 1. Dream default useLlm=true -> invokes LLM; flipping dream.useLlm -> false skips LLM; flipping back to true restores it
+  const dreamWithDefaultLlm = await rt.dreamApi.runDream({ dryRun: true, force: true })
+  assert.equal(dreamWithDefaultLlm.llmStatus, 'ok')
+  assert.equal(llmDreamCalls, 1)
+
+  updateVolatile(rawSchemaConfig.dream.useLlm, createVolatile(false))
+  assert.equal(svc.getSettingsSnapshot().dream.useLlm, false)
+
   const dreamSkipped = await rt.dreamApi.runDream({ dryRun: true, force: true })
   assert.equal(dreamSkipped.llmStatus, 'skipped')
-  assert.equal(llmDreamCalls, 0)
+  assert.equal(llmDreamCalls, 1)
 
   updateVolatile(rawSchemaConfig.dream.useLlm, createVolatile(true))
   assert.equal(svc.getSettingsSnapshot().dream.useLlm, true)
 
-  const dreamWithLlm = await rt.dreamApi.runDream({ dryRun: true, force: true })
-  assert.equal(dreamWithLlm.llmStatus, 'ok')
-  assert.equal(llmDreamCalls, 1)
+  const dreamReenabled = await rt.dreamApi.runDream({ dryRun: true, force: true })
+  assert.equal(dreamReenabled.llmStatus, 'ok')
+  assert.equal(llmDreamCalls, 2)
+
+  // Live frequency updates reflect immediately in snapshot and shouldRunDream
+  updateVolatile(rawSchemaConfig.dream.intervalHours, createVolatile(6))
+  assert.equal(svc.getSettingsSnapshot().dream.intervalHours, 6)
+  assert.equal(rt.dreamApi.shouldRunDream({ isIdle: true }), true)
+  updateVolatile(rawSchemaConfig.dream.intervalHours, createVolatile(0))
+  updateVolatile(rawSchemaConfig.dream.intervalDays, createVolatile(2))
+  assert.equal(svc.getSettingsSnapshot().dream.intervalDays, 2)
 
   // 2. Toggling dream.enabled, briefing.enabled, correction.autoCapture, sections.lessons.enabled live
   // preserves frozen snapshot without invalidation!

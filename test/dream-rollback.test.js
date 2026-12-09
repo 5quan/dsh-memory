@@ -20,7 +20,13 @@ function setupDreamEnv(t, { dreamConfig = {}, llmHandler } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-dream-'))
   let nowMs = Date.parse('2026-11-25T10:00:00+08:00')
   const clock = { now: () => nowMs }
-  assert.equal(normalizeConfig({ home: dir }).dream.useLlm, false)
+  const defaults = normalizeConfig({ home: dir })
+  assert.equal(defaults.dream.useLlm, true)
+  assert.equal(defaults.dream.intervalDays, 1)
+  assert.equal(defaults.dream.minNewJournals, 1)
+  assert.equal(defaults.dream.intervalHours, 0)
+  assert.equal(defaults.dream.maxJournalChars, 8000)
+  assert.equal(defaults.dream.maxJournalsPerRun, 7)
   const config = normalizeConfig({
     home: dir,
     timeZone: 'Asia/Shanghai',
@@ -438,4 +444,111 @@ test('condenseJournalForDream keeps decisions and entities even when lessons sec
   assert.equal(condensed.includes('两个独立项目'), true)
   assert.equal(condensed.includes('## 提到的实体'), true)
   assert.equal(condensed.includes('dsh-mnemon'), true)
+})
+
+test('daily Dream uses logical-day alignment (avoids 24h wall-clock drift) and supports intervalHours override', async (t) => {
+  const env = setupDreamEnv(t, {
+    dreamConfig: {
+      intervalDays: 1,
+      minNewJournals: 1,
+    },
+    llmHandler: async () => JSON.stringify({ proposals: [] }),
+  })
+
+  // Seed 2026-11-23 journal and run Dream late in logical day 2026-11-24 (04:00)
+  await journalApi.writeJournalAtomic(env.dir, '2026-11-23', '# 2026-11-23 日报\n## 发生了什么\n- Day 23\n')
+  env.setNow(Date.parse('2026-11-24T04:00:00+08:00'))
+  assert.equal(env.dreamApi.shouldRunDream({ isIdle: true }), true)
+  await env.dreamApi.runDream({ scope: 'default', dryRun: false })
+  assert.equal(env.dreamApi.shouldRunDream({ isIdle: true }), false)
+
+  // Next logical day 2026-11-25 at 02:35 (only 22.58h wall-clock elapsed < 24h) -> still eligible!
+  await journalApi.writeJournalAtomic(env.dir, '2026-11-24', '# 2026-11-24 日报\n## 发生了什么\n- Day 24\n')
+  env.setNow(Date.parse('2026-11-25T02:35:00+08:00'))
+  assert.equal(env.dreamApi.shouldRunDream({ isIdle: true }), true)
+  await env.dreamApi.runDream({ scope: 'default', dryRun: false })
+
+  // Same logical day later (2026-11-25T18:00) -> already dreamed today -> false
+  env.setNow(Date.parse('2026-11-25T18:00:00+08:00'))
+  assert.equal(env.dreamApi.shouldRunDream({ isIdle: true }), false)
+
+  // Enable intervalHours=2 + minNewJournals=0 -> controlled strictly by elapsed hours
+  env.config.dream.intervalHours = 2
+  env.config.dream.minNewJournals = 0
+  env.setNow(Date.parse('2026-11-25T04:00:00+08:00')) // 1.42h after 02:35 < 2h
+  assert.equal(env.dreamApi.shouldRunDream({ isIdle: true }), false)
+  env.setNow(Date.parse('2026-11-25T05:00:00+08:00')) // 2.42h >= 2h
+  assert.equal(env.dreamApi.shouldRunDream({ isIdle: true }), true)
+})
+
+test('daily Dream injects entity IDs, open & rejected buffer context, and deduplicates add proposals before quota cap', async (t) => {
+  const env = setupDreamEnv(t, {
+    dreamConfig: {
+      maxAddPerRun: 1,
+      minNewJournals: 1,
+      rejectCooldownDays: 30,
+    },
+    llmHandler: async () => JSON.stringify({
+      proposals: [
+        { target: 'profile', op: 'add', section: '基本信息', content: '已有画像事实', reason: 'dup profile' },
+        { target: 'entity:DS Bot', op: 'add', content: '本地版本 v0.3.6', reason: 'dup entity' },
+        { target: 'lesson:Nginx上线', op: 'add', content: '先跑 nginx -t 再 reload', reason: 'dup lesson' },
+        { target: 'profile', op: 'add', section: '基本信息', content: '真正全新的长期画像事实', reason: 'brand new' },
+      ],
+    }),
+  })
+
+  await profileApi.applyProfileBatch(env.dir, [
+    { op: 'add', section: '基本信息', content: '已有画像事实', added: '2026-11-01', source: 'manual' },
+  ])
+  await entityApi.upsertEntity(env.dir, {
+    name: 'DS Bot',
+    aliases: ['ds-bot'],
+    content: '本地版本 v0.3.6',
+    added: '2026-11-01',
+    source: 'manual',
+    pinned: true,
+  })
+  await lessonApi.upsertLesson(env.dir, {
+    name: 'Nginx上线',
+    triggers: ['nginx'],
+    content: '先跑 nginx -t 再 reload',
+    added: '2026-11-01',
+    source: 'manual',
+  })
+  await env.bufferApi.appendCreate({
+    logicalDate: '2026-11-24',
+    scope: 'default',
+    sourceType: 'dream',
+    target: 'profile',
+    op: 'add',
+    section: '沟通与工作偏好',
+    content: '待审中的 Dream 提案示例',
+  })
+  const rejected = await env.bufferApi.appendCreate({
+    logicalDate: '2026-11-24',
+    scope: 'default',
+    sourceType: 'dream',
+    target: 'profile',
+    op: 'add',
+    section: '沟通与工作偏好',
+    content: '被用户驳回的 Dream 提案示例',
+  })
+  await env.bufferApi.updateStatuses([rejected.id], 'rejected', { by: 'user', reason: '暂不需要' })
+  await journalApi.writeJournalAtomic(env.dir, '2026-11-24', '# 2026-11-24 日报\n## 做出的决定\n- 推进日常整理\n')
+
+  const res = await env.dreamApi.runDream({ scope: 'default', dryRun: true })
+  assert.equal(res.llmStatus, 'ok')
+  // Pre-quota dedup skips duplicates without wasting maxAddPerRun=1
+  assert.equal(res.proposals.length, 1)
+  assert.equal(res.proposals[0].content, '真正全新的长期画像事实')
+  assert.equal(res.skippedReasons.some(s => s.reason === 'ALREADY_IN_PROFILE'), true)
+  assert.equal(res.skippedReasons.some(s => s.reason === 'ALREADY_IN_ENTITY'), true)
+  assert.equal(res.skippedReasons.some(s => s.reason === 'ALREADY_IN_LESSON'), true)
+
+  const sentPrompt = env.llmRequests.at(-1).messages[0].content[0].text
+  assert.equal(sentPrompt.includes('[ent_01 | pinned] 本地版本 v0.3.6'), true)
+  assert.equal(sentPrompt.includes('待审中的 Dream 提案示例'), true)
+  assert.equal(sentPrompt.includes('被用户驳回的 Dream 提案示例'), true)
+  assert.equal(sentPrompt.includes('暂不需要'), true)
 })

@@ -23,7 +23,7 @@
 | **M3** | ✅ 已完成 | 初始画像冷启动引导（空画像首次加载触发，多端自适应 `show_view`/`ask_user`/`ask_user_question`/文本，Prefix Cache 保护）、每日晨报汇总与批量确认（`approve`/`reject` + `settleNow`）、轻量纠偏捕获（`source_type: 'correction'`），以及公开 Cordis 服务 `dshMemory` 与 `dsh-memory/day-rolled-over` 事件 |
 | **M4** | ✅ 已完成 | 规则 + LLM 双通道 Dream（`dream.lock`、失败不推水位、无证据不动、冲突标 `[CONFLICT]`、`expires` 到期淘汰、`rejectCooldownDays` 冷却期、`maxChangeRatio` 上限与 `retired.jsonl` 通用回滚）、`memory_read_context` 行窗口邻接扩展、`guard.js` 幂等去重与凭据“只记名不记值”拦截、`memory_forget` 补清 `PROFILE.md`/`retired.jsonl`，以及离线/在线消融评测脚本 |
 | **M5** | ✅ 已完成 | 避坑经验与程序性记忆（`lessons/*.md`、`target: 'lesson:<名称>'`、标签/触发词动态召回、`memory_lesson_manage`，`dshMemory` 新增 `matchLessons`/`getLesson`/`listLessons` 供外层及原版 DSH 复用；可执行技能留在执行层） |
-| **M5.5** | ✅ 已完成 | DSH 原生 `.volatile()` 实时设置开关（`export const Config` 自动投影设置页）、`dream.useLlm` 分级默认关闭策略（`false`）、`dshMemory.getSettingsSnapshot()` 与本使用说明书 |
+| **M5.5** | ✅ 已完成 | DSH 原生 `.volatile()` 实时设置开关（`export const Config` 自动投影设置页）、可调做梦频率与每日默认基线、`dshMemory.getSettingsSnapshot()` 与本使用说明书 |
 | **`#13`** | ✅ 已完成 | `origin === 'subagent'` 默认隔离（`ingest.injectSubagentContext: false` 跳过冻结前缀快照与增量，保留 `user-only` 人类消息与纠偏采集）、15 个 `memory_*` 工具 `subagent` 只读执行边界，以及 `memory_search` 补齐 `entities/*.md` / `lessons/*.md` 正文检索（`### Card Matches`） |
 | **`#9`** | ✅ 已完成 | 全系统流程与 Digest/Dream/`USAGE_GUIDANCE` 提示词调优（修复 `condenseJournalForDream` 日报尾部截断 + Knowledge Wiki/Analyzer-Organizer）、`tools.profile: compact` 主会话低频工具收敛与晨报防打扰治理、`work`/`chat` 场景模式 + `status: archived` 防串台、`snapshotRefreshIdleMinutes` 闲置指纹刷新、可选本地 `Float32Array` BLOB 向量 + RRF 混合重排（默认关闭）以及写入侧提示注入防护（`INJECTION_DETECTED`） |
 
@@ -110,12 +110,12 @@
 - **自动触发时间**：接在 `rollover` 空闲巡检之后，需**同时满足 4 项**：
   1. `dream.enabled === true`；
   2. 非启动补结，且连续空闲 `>= idleMinutes`（默认 30 分钟）；
-  3. 距上次成功做梦 `>= dream.intervalDays`（默认 **7 天**）；
-  4. 自上次水位以来新增历史日报 `>= dream.minNewJournals`（默认 **3 份**）。
+  3. 频率间隔满足：`dream.intervalHours > 0` 时按距上次成功做梦的**小时数**（如 `1`=每小时）判定；否则按逻辑日差值 `>= dream.intervalDays`（默认 **1 天=每日一次**，不受 24h 墙钟漂移影响）；
+  4. 自上次水位以来新增历史日报 `>= dream.minNewJournals`（默认 **1 份**）。
 - **并发与水位安全**：抢占 `dream.lock`（超 30 分钟僵死锁自动回收）；水位 `dream:<scope>` **仅在非 `dryRun` 且 LLM 未失败时推进**，失败保留原水位下次重跑。
 - **双通道四阶段（`Orient → Gather → Consolidate → Prune`）**：
   - **规则通道（必跑、零费用）**：清理 `PROFILE.md` / `lessons/` 中 `expires <= today` 到期条、检测三处主存储内归一化完全重复条、诊断预算压力与超大卡片、补建缺失月度 `history/`。
-  - **LLM 语义通道（默认关闭 `dream.useLlm: false`）**：未手动开启前不会在后台静默调用 LLM；可通过设置开关开启，或手动运行 `memory_dream_now(dryRun: true, useLlm: true)` 试跑预览，支持自然语言 `dream.instructions`。
+  - **LLM 语义通道（默认开启 `dream.useLlm: true`）**：可随时通过 `.volatile()` 热开关关闭或调整模型（无可用模型时自动平滑降级为纯规则通道）；支持 `dream.maxJournalChars`（默认 `8000`）/ `dream.maxJournalsPerRun`（默认 `7`）、待审与冷却期驳回提案去重、以及 `dream.instructions`。
 - **代码后置安全护栏**：
   - 无证据不动（绝不因久未提及而淘汰）；
   - 绝不修改/淘汰 `pinned` 条目（`PINNED_PROTECTED`）；
@@ -183,10 +183,14 @@
 | `correction.autoCapture` | `true` | `.volatile()` | 轻量规则自动捕获用户纠偏开关 |
 | `correction.defaultSection` | `'长期规矩与边界'` | `.volatile()` | 自动捕获纠偏默认写入分节 |
 | `dream.enabled` | `true` | `.volatile()` | 做梦后台整理总开关 |
-| `dream.useLlm` | **`false`** | `.volatile()` | 做梦 LLM 语义层开关（默认关闭，仅跑确定性规则；试跑满意后再开启） |
-| `dream.intervalDays` | `7` | `.volatile()` | 自动做梦最小间隔天数 |
-| `dream.minNewJournals` | `3` | `.volatile()` | 自动做梦所需新增日报数阈值 |
-| `dream.maxChangeRatio` | `0.2` | `.volatile()` | 单次做梦最大非锁定画像修改比例 |
+| `dream.useLlm` | **`true`** | `.volatile()` | 做梦 LLM 语义层开关（默认开启，无可用模型时平滑降级为纯规则通道） |
+| `dream.intervalHours` | `0` | `.volatile()` | 按小时做梦间隔覆盖（`0` 按逻辑日 `intervalDays` 调度；`>0` 按小时频率触发） |
+| `dream.intervalDays` | `1` | `.volatile()` | 自动做梦最小逻辑日间隔（默认每天一次，仅在 `intervalHours=0` 时生效） |
+| `dream.minNewJournals` | `1` | `.volatile()` | 自动做梦所需新增日报数阈值（默认有新日报即触发） |
+| `dream.maxChangeRatio` | `0.2` | `.volatile()` | 单次做梦最大非锁定画像修改/淘汰比例 |
+| `dream.maxAddPerRun` | `5` | `.volatile()` | 单次做梦向 `PROFILE.md` 新增（`add`）条目的独立数量上限 |
+| `dream.maxJournalChars` | `8000` | `.volatile()` | 单篇日报送入 Dream 的分节按权重裁剪字符预算上限（`1000..32000`） |
+| `dream.maxJournalsPerRun` | `7` | `.volatile()` | 单次 Dream 最多纳入的近期日报篇数（`1..30`） |
 | `dream.rejectCooldownDays` | `30` | `.volatile()` | 被驳回 Dream 提案的冷却天数 |
 | `dream.instructions` | `''` | `.volatile()` | 可选自然语言做梦整理关注目标 |
 | `digest.llm.provider` / `digest.llm.model` | `''` | `.volatile()` | 日结（Digest）专用模型覆盖（优先级：`digest.llm` → `llm` → 默认模型） |
