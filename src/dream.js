@@ -164,6 +164,38 @@ function daysBetweenLogicalDates(fromDate, toDate) {
   return Math.round((b - a) / 86_400_000)
 }
 
+function microMetaKey(scope) {
+  return `dream:micro:${scope}`
+}
+
+const MICRO_DREAM_SYSTEM_PROMPT = `你是一个专注盘中实时增量整理的个人记忆后台助手（Micro-Dream Observer）。
+请在一天尚未结束、还未生成日报之前，快速扫描今日刚刚新增的一小段对话记录，结合现有画像与实体摘要，完成两项高价值识别：
+
+1. **隐性语义纠偏识别（kind: "correction"）**：
+   - 当用户表达了纠正、否定、工作偏好调整、架构边界或“不要再/以后改为”等长期要求时（即使未使用固定口癖句式，例如“这块的定位其实只是…”、“我其实更习惯…”），提取为简洁明确的 \`target: "profile"\` 或 \`target: "lesson:<名称>"\` 提案，设置 \`kind: "correction"\`。
+   - **必须**附带本批对话中真实存在的 \`user\` 或 \`card\` 发言的完整 \`evidenceAnchor\`（如 \`chat://YYYY-MM-DD#session#seq\`），绝不伪造或引用 assistant 发言作为纠偏锚点。
+2. **即时高信号长期知识提纯（kind: "dream", op: "add"）**：
+   - 仅提取跨日可复用的重要决定、重要项目实体（\`entity:<名称>\` 可附 \`aliases\`）或踩坑经验（\`lesson:<名称>\` 可附 \`tags\` / \`triggers\`）。
+   - 跳过一次性琐碎问答、过程性命令回显、已存在于画像/实体/待审提案或冷却期已驳回的内容；无值得记录项时直接返回 {"proposals": []}。
+
+严格输出合法 JSON：
+{
+  "proposals": [
+    {
+      "kind": "correction" | "dream",
+      "target": "profile" | "entity:<名称>" | "lesson:<名称>",
+      "op": "add",
+      "section": "PROFILE 分节名（如 长期规矩与边界 / 沟通与工作偏好 / 基本信息）",
+      "content": "简洁客观的长期记忆或纠偏规则",
+      "reason": "简短依据",
+      "evidenceAnchor": "chat://YYYY-MM-DD#session#seq（correction 时必填真实用户锚点）",
+      "aliases": ["可选实体别名"],
+      "tags": ["可选标签"],
+      "triggers": ["可选触发关键词"]
+    }
+  ]
+}`
+
 function metaKey(scope) {
   return `dream:${scope}`
 }
@@ -428,6 +460,499 @@ export function createDreamApi({
     }
   }
 
+  function shouldRunMicroDream({ scope = 'default' } = {}) {
+    if (config.dream?.enabled === false) return false
+    if (config.dream?.useLlm === false) return false
+    if (config.dream?.micro?.enabled !== true) return false
+    if (typeof store.countMessagesAfterId !== 'function') return false
+
+    const todayDate = currentLogicalDate()
+    const meta = store.getMeta(microMetaKey(scope))
+    const intervalHours = config.dream?.micro?.intervalHours ?? 1
+    if (meta?.lastSuccessAt != null) {
+      const elapsedHours = (clock.now() - meta.lastSuccessAt) / 3_600_000
+      if (elapsedHours < intervalHours) return false
+    }
+
+    const afterId = meta?.lastLogicalDate === todayDate ? (meta.lastProcessedMessageId ?? 0) : 0
+    const { total, userCount } = store.countMessagesAfterId(todayDate, afterId, { scope })
+    const minNew = config.dream?.micro?.minNewMessages ?? 4
+    return total >= minNew && userCount >= 1
+  }
+
+  function buildBufferContext(allBufferItems) {
+    const nowMs = clock.now()
+    const cooldownMs = (config.dream?.rejectCooldownDays ?? 30) * 86_400_000
+    const openDreamItems = allBufferItems.filter(
+      item => (item.source_type === 'dream' || item.source_type === 'correction')
+        && (item.status === 'pending' || item.status === 'approved'),
+    )
+    const rejectedDreamItems = allBufferItems.filter(
+      item => (item.source_type === 'dream' || item.source_type === 'correction')
+        && item.status === 'rejected',
+    )
+    const activeRejectedDreamItems = rejectedDreamItems.filter((item) => {
+      const rejectedAt = Date.parse(item.updated_at || item.created_at || '')
+      return Number.isFinite(rejectedAt) && (nowMs - rejectedAt < cooldownMs)
+    })
+    return { nowMs, cooldownMs, openDreamItems, rejectedDreamItems, activeRejectedDreamItems }
+  }
+
+  function buildSharedPromptSections({ entities, lessons, openDreamItems, activeRejectedDreamItems, includeLessons = true }) {
+    const entitiesPromptSection = entities.length > 0
+      ? [
+        '',
+        '## 当前实体档案卡摘要（entities/）',
+        entities.slice(0, 40).map((e) => {
+          const facts = (e.facts ?? []).filter(f => !f?.rawOnly).slice(0, 10)
+          const factSummary = facts.length > 0
+            ? facts.map(f => `[${f.id || 'no-id'}${f.pinned ? ' | pinned' : ''}] ${clipText(f.content, 180)}`).join('；')
+            : '（暂无事实）'
+          return `- ${e.name}${e.aliases?.length ? `（别名：${e.aliases.join('、')}）` : ''}：${factSummary}`
+        }).join('\n'),
+      ]
+      : []
+    const lessonsPromptSection = includeLessons && lessons.length > 0
+      ? ['', '## 当前避坑经验卡（lessons/）', lessons.slice(0, 30).map(l => clipText(l.raw, 1200)).join('\n\n')]
+      : []
+    const openDreamPromptSection = openDreamItems.length > 0
+      ? [
+        '',
+        '## 当前缓冲区待审 Dream 提案（勿重复生成同义建议）',
+        openDreamItems.slice(-25).map(item => `- (${item.op} -> ${item.target}${item.supersedes_id ? `:${item.supersedes_id}` : ''}) ${clipText(item.content, 160)}`).join('\n'),
+      ]
+      : []
+    const rejectedDreamPromptSection = activeRejectedDreamItems.length > 0
+      ? [
+        '',
+        '## 冷却期内已驳回提案（用户明确拒绝，勿换词重复提议）',
+        activeRejectedDreamItems.slice(-20).map(item => `- (${item.op} -> ${item.target}${item.supersedes_id ? `:${item.supersedes_id}` : ''}) ${clipText(item.content, 140)}${item.last_reason ? `（驳回原因：${clipText(item.last_reason, 60)}）` : ''}`).join('\n'),
+      ]
+      : []
+    return { entitiesPromptSection, lessonsPromptSection, openDreamPromptSection, rejectedDreamPromptSection }
+  }
+
+  function parseNormalizedLlmProposals(rawLlm, { defaultReason = 'dream semantic consolidation', allowCorrectionKind = false } = {}) {
+    const parsed = parseDreamJson(rawLlm)
+    const cleanTermList = val => (
+      Array.isArray(val) ? val.map(x => String(x ?? '').trim()).filter(Boolean) : undefined
+    )
+    const out = []
+    for (const p of parsed) {
+      if (!p || typeof p !== 'object') continue
+      const aliases = cleanTermList(p.aliases)
+      const tags = cleanTermList(p.tags)
+      const triggers = cleanTermList(p.triggers)
+      const kind = allowCorrectionKind && p.kind === 'correction' ? 'correction' : 'dream'
+      out.push({
+        channel: 'llm',
+        kind,
+        target: String(p.target ?? 'profile').trim(),
+        op: String(p.op ?? 'add').trim(),
+        targetId: typeof p.targetId === 'string' ? p.targetId.trim() : undefined,
+        section: typeof p.section === 'string' ? p.section.trim() : '其他长期事实',
+        content: String(p.content ?? '').trim(),
+        reason: typeof p.reason === 'string' ? p.reason.trim() : defaultReason,
+        evidenceAnchor: typeof p.evidenceAnchor === 'string' && p.evidenceAnchor.trim() !== '' ? p.evidenceAnchor.trim() : null,
+        conflict: p.conflict === true,
+        expires: typeof p.expires === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.expires.trim()) ? p.expires.trim() : undefined,
+        ...(aliases?.length ? { aliases } : {}),
+        ...(tags?.length ? { tags } : {}),
+        ...(triggers?.length ? { triggers } : {}),
+      })
+    }
+    return out
+  }
+
+  function verifyAndFilterCandidates({
+    candidates,
+    profileEntries,
+    entities,
+    lessons,
+    openDreamItems,
+    rejectedDreamItems,
+    nowMs,
+    cooldownMs,
+  }) {
+    const skippedReasons = []
+    const verified = []
+    const seenKeysThisRun = new Set()
+
+    const existingProfileHashes = new Set(
+      profileEntries.map(e => normalizeContentForHash(e.content)).filter(Boolean),
+    )
+    const findEntityCard = (entName) => {
+      const slug = slugifyName(entName, 'ent')
+      return entities.find(e => (
+        e.name === entName
+        || e.slug === entName
+        || e.name.toLowerCase() === entName.toLowerCase()
+        || e.slug === slug
+      ))
+    }
+    const findLessonCard = (lessonName) => {
+      const targetSlug = slugifyName(lessonName, 'les')
+      return lessons.find(l => (
+        l.name === lessonName
+        || l.slug === lessonName
+        || l.name.toLowerCase() === lessonName.toLowerCase()
+        || l.slug === targetSlug
+      ))
+    }
+    const isValidDreamTarget = (t) => (
+      t === 'profile'
+      || (t.startsWith('entity:') && t.slice('entity:'.length).trim().length > 0)
+      || (t.startsWith('lesson:') && t.slice('lesson:'.length).trim().length > 0)
+    )
+    const blockReasonForEntry = (entry, candidate, { checkAuthority = true } = {}) => {
+      if (!entry) return 'TARGET_NOT_FOUND'
+      if (entry.pinned) return 'PINNED_PROTECTED'
+      if (checkAuthority && candidate.channel === 'llm' && isHighAuthorityProfileEntry(entry, store) && candidate.conflict !== true) {
+        const evMsg = candidate.evidenceAnchor ? store.getMessageByAnchor(candidate.evidenceAnchor) : undefined
+        const hasVerifiedHumanEvidence = Boolean(evMsg && (evMsg.role === 'user' || evMsg.role === 'card'))
+        if (!hasVerifiedHumanEvidence) return 'AUTHORITY_PROTECTED'
+      }
+      return null
+    }
+
+    for (const candidate of candidates) {
+      const { target, op, targetId, content } = candidate
+      if (!isValidDreamTarget(target)) {
+        skippedReasons.push({ candidate, reason: 'INVALID_TARGET' })
+        continue
+      }
+      if (op !== 'add' && op !== 'replace' && op !== 'retire') {
+        skippedReasons.push({ candidate, reason: 'INVALID_OP' })
+        continue
+      }
+      if (!content) {
+        skippedReasons.push({ candidate, reason: 'EMPTY_CONTENT' })
+        continue
+      }
+      if (detectSecret(content).detected) {
+        skippedReasons.push({ candidate, reason: 'SECRET_DETECTED' })
+        continue
+      }
+      if (config?.guard?.blockPromptInjection !== false && detectPromptInjection(content).detected) {
+        skippedReasons.push({ candidate, reason: 'INJECTION_DETECTED' })
+        continue
+      }
+
+      if (op === 'add') {
+        const normHash = normalizeContentForHash(content)
+        if (normHash) {
+          if (target === 'profile' && existingProfileHashes.has(normHash)) {
+            skippedReasons.push({ candidate, reason: 'ALREADY_IN_PROFILE' })
+            continue
+          }
+          if (target.startsWith('entity:')) {
+            const ent = findEntityCard(target.slice('entity:'.length).trim())
+            if (ent?.facts?.some(f => !f?.rawOnly && normalizeContentForHash(f.content) === normHash)) {
+              skippedReasons.push({ candidate, reason: 'ALREADY_IN_ENTITY' })
+              continue
+            }
+          }
+          if (target.startsWith('lesson:')) {
+            const lesson = findLessonCard(target.slice('lesson:'.length).trim())
+            if (lesson?.entries?.some(e => !e?.rawOnly && normalizeContentForHash(e.content) === normHash)) {
+              skippedReasons.push({ candidate, reason: 'ALREADY_IN_LESSON' })
+              continue
+            }
+          }
+        }
+      }
+
+      if (target === 'profile' && (op === 'replace' || op === 'retire')) {
+        const entry = profileEntries.find(e => e.id === targetId)
+        const block = blockReasonForEntry(entry, candidate, { checkAuthority: true })
+        if (block) {
+          skippedReasons.push({ candidate, reason: block })
+          continue
+        }
+      }
+
+      if (target.startsWith('entity:') && (op === 'replace' || op === 'retire')) {
+        const entName = target.slice('entity:'.length).trim()
+        const ent = findEntityCard(entName)
+        const fact = ent?.facts?.find(f => f.id === targetId)
+        const block = blockReasonForEntry(fact, candidate, { checkAuthority: false })
+        if (block) {
+          skippedReasons.push({ candidate, reason: block })
+          continue
+        }
+      }
+
+      if (target.startsWith('lesson:') && (op === 'replace' || op === 'retire')) {
+        const lesson = findLessonCard(target.slice('lesson:'.length).trim())
+        const entry = lesson?.entries?.find(e => !e.rawOnly && e.id === targetId)
+        const block = blockReasonForEntry(entry, candidate, { checkAuthority: true })
+        if (block) {
+          skippedReasons.push({ candidate, reason: block })
+          continue
+        }
+      }
+
+      const dreamKey = candidate.dreamKey
+        || (targetId ? `${target}:${op}:${targetId}` : `${target}:${op}:${computeContentHash(content)}`)
+
+      if (seenKeysThisRun.has(dreamKey)) {
+        skippedReasons.push({ candidate, reason: 'DUPLICATE_IN_RUN' })
+        continue
+      }
+
+      const alreadyOpen = openDreamItems.some(
+        item => item.dream_key === dreamKey || (targetId && item.target === target && item.supersedes_id === targetId),
+      )
+      if (alreadyOpen) {
+        skippedReasons.push({ candidate, reason: 'ALREADY_OPEN_IN_BUFFER' })
+        continue
+      }
+
+      const inCooldown = rejectedDreamItems.some((item) => {
+        const sameTarget = item.dream_key === dreamKey || (targetId && item.target === target && item.supersedes_id === targetId)
+        if (!sameTarget) return false
+        const rejectedAt = Date.parse(item.updated_at || item.created_at || '')
+        if (!Number.isFinite(rejectedAt)) return false
+        return nowMs - rejectedAt < cooldownMs
+      })
+      if (inCooldown) {
+        skippedReasons.push({ candidate, reason: 'REJECT_COOLDOWN' })
+        continue
+      }
+
+      seenKeysThisRun.add(dreamKey)
+      verified.push({ ...candidate, dreamKey })
+    }
+
+    const nonPinnedCount = profileEntries.filter(e => !e.pinned).length
+    const maxProfileProposals = nonPinnedCount === 0
+      ? 0
+      : Math.max(1, Math.floor(nonPinnedCount * (config.dream?.maxChangeRatio ?? 0.2)))
+    const maxProfileAdds = Number.isInteger(config.dream?.maxAddPerRun) && config.dream.maxAddPerRun >= 0
+      ? config.dream.maxAddPerRun
+      : 5
+
+    let profileMutationCount = 0
+    let profileAddCount = 0
+    const accepted = []
+    for (const proposal of verified) {
+      if (proposal.target === 'profile') {
+        if (proposal.op === 'add') {
+          if (profileAddCount >= maxProfileAdds) {
+            skippedReasons.push({ candidate: proposal, reason: 'ADD_CAP_REACHED' })
+            continue
+          }
+          profileAddCount += 1
+        } else {
+          if (profileMutationCount >= maxProfileProposals) {
+            skippedReasons.push({ candidate: proposal, reason: 'RATIO_CAP_REACHED' })
+            continue
+          }
+          profileMutationCount += 1
+        }
+      }
+      accepted.push(proposal)
+    }
+
+    return { accepted, skippedReasons, nonPinnedCount, maxProfileProposals, maxProfileAdds }
+  }
+
+  async function writeAcceptedProposals(accepted, { todayDate, scope, isMicro = false }) {
+    const written = []
+    const semanticObserverEnabled = config.correction?.semanticObserver !== false
+    for (const p of accepted) {
+      let sourceType = 'dream'
+      let producer = p.channel === 'rule' ? 'dream-rule' : (isMicro ? 'micro-dream' : 'dream-llm')
+      if (isMicro && p.kind === 'correction' && semanticObserverEnabled) {
+        const evMsg = p.evidenceAnchor ? store.getMessageByAnchor(p.evidenceAnchor) : undefined
+        if (evMsg && (evMsg.role === 'user' || evMsg.role === 'card')) {
+          sourceType = 'correction'
+          producer = 'micro-dream-correction'
+        }
+      }
+      const created = await bufferApi.appendCreate({
+        logicalDate: todayDate,
+        scope,
+        sourceType,
+        target: p.target,
+        op: p.op,
+        section: p.section || '其他长期事实',
+        content: p.content,
+        supersedesId: p.targetId ?? null,
+        anchor: p.evidenceAnchor ?? null,
+        pinned: false,
+        ...(p.aliases?.length ? { aliases: p.aliases } : {}),
+        ...(p.tags?.length ? { tags: p.tags } : {}),
+        ...(p.triggers?.length ? { triggers: p.triggers } : {}),
+        ...(p.expires ? { expires: p.expires } : {}),
+        dreamKey: p.dreamKey,
+        reason: p.reason,
+        conflict: p.conflict === true,
+        producer,
+      })
+      if (!created.duplicate) {
+        written.push({ ...created, resolvedSourceType: sourceType, resolvedProducer: producer })
+      }
+    }
+    return written
+  }
+
+  async function runMicroDream({
+    scope = 'default',
+    dryRun = false,
+    signal,
+  } = {}) {
+    if (inFlight) {
+      return { ok: false, skipped: true, mode: 'micro', reason: 'DREAM_LOCKED' }
+    }
+    inFlight = true
+    const releaseLock = await acquireFileLock()
+    if (!releaseLock) {
+      inFlight = false
+      return { ok: false, skipped: true, mode: 'micro', reason: 'DREAM_LOCKED' }
+    }
+
+    try {
+      const todayDate = currentLogicalDate()
+      if (typeof store.listMessagesAfterId !== 'function') {
+        return { ok: true, skipped: true, mode: 'micro', reason: 'STORE_UNSUPPORTED', todayDate }
+      }
+      const meta = store.getMeta(microMetaKey(scope))
+      const afterId = meta?.lastLogicalDate === todayDate ? (meta.lastProcessedMessageId ?? 0) : 0
+      const maxMessagesPerRun = config.dream?.micro?.maxMessagesPerRun ?? 40
+      const newMessages = store.listMessagesAfterId(todayDate, afterId, { scope, limit: maxMessagesPerRun })
+      const hasHumanMessage = newMessages.some(m => m.role === 'user' || m.role === 'card')
+      if (newMessages.length === 0 || !hasHumanMessage) {
+        return { ok: true, skipped: true, mode: 'micro', reason: 'NO_NEW_MESSAGES', todayDate }
+      }
+
+      const selection = resolveModelSelection(ctx, config, 'dream')
+      if (!selection) {
+        return {
+          ok: true,
+          skipped: true,
+          mode: 'micro',
+          reason: 'NO_MODEL',
+          llmStatus: 'skipped_no_model',
+          todayDate,
+        }
+      }
+
+      const profileRaw = profileApi.readProfile(config.home)
+      const profileEntries = profileApi.parseProfileEntries(profileRaw)
+      const entities = entityApi ? entityApi.listEntities(config.home) : []
+      const lessons = lessonApi ? lessonApi.listLessons(config.home) : []
+      const allBufferItems = bufferApi.listItems({ scope })
+      const { nowMs, cooldownMs, openDreamItems, rejectedDreamItems, activeRejectedDreamItems } = buildBufferContext(allBufferItems)
+      const { entitiesPromptSection, openDreamPromptSection, rejectedDreamPromptSection } = buildSharedPromptSections({
+        entities,
+        lessons,
+        openDreamItems,
+        activeRejectedDreamItems,
+        includeLessons: false,
+      })
+
+      const semanticObserver = config.correction?.semanticObserver !== false
+      const instructionsBlock = config.dream?.instructions
+        ? `\n用户定制关注重点（dream.instructions）：\n${config.dream.instructions}\n`
+        : ''
+      const messagesBlock = newMessages
+        .map(m => `- [${m.anchor}] (${m.role}) ${clipText(m.text, 500)}`)
+        .join('\n')
+
+      const prompt = [
+        `当前逻辑日期：${todayDate}`,
+        `语义纠偏观察者：${semanticObserver ? '已启用' : '已关闭（仅提纯普通 Dream 提案）'}`,
+        instructionsBlock,
+        '## 当前核心画像 PROFILE.md',
+        profileRaw || '（空）',
+        ...entitiesPromptSection,
+        ...openDreamPromptSection,
+        ...rejectedDreamPromptSection,
+        '',
+        '## 今日新增对话增量（按时间顺序）',
+        messagesBlock,
+      ].join('\n')
+
+      let llmStatus = 'skipped'
+      let llmError = null
+      let degraded = false
+      let llmCandidates = []
+
+      try {
+        const rawLlm = await callLlmOneShot(ctx, {
+          ...selection,
+          system: MICRO_DREAM_SYSTEM_PROMPT,
+          prompt,
+          signal,
+        })
+        llmCandidates = parseNormalizedLlmProposals(rawLlm, {
+          defaultReason: 'micro-dream intraday consolidation',
+          allowCorrectionKind: semanticObserver,
+        })
+        llmStatus = 'ok'
+      } catch (error) {
+        llmStatus = 'failed'
+        degraded = true
+        llmError = error?.message ?? String(error)
+        warn('dsh-memory: micro-dream LLM pass failed (watermark held): %s', llmError)
+      }
+
+      const { accepted, skippedReasons, nonPinnedCount, maxProfileProposals, maxProfileAdds } = verifyAndFilterCandidates({
+        candidates: llmCandidates,
+        profileEntries,
+        entities,
+        lessons,
+        openDreamItems,
+        rejectedDreamItems,
+        nowMs,
+        cooldownMs,
+      })
+
+      const writtenProposals = dryRun
+        ? []
+        : await writeAcceptedProposals(accepted, { todayDate, scope, isMicro: true })
+
+      const maxProcessedId = newMessages.reduce((maxId, m) => (Number(m.id) > maxId ? Number(m.id) : maxId), afterId)
+      if (!dryRun && llmStatus === 'ok') {
+        store.setMeta(
+          microMetaKey(scope),
+          {
+            lastSuccessAt: nowMs,
+            lastLogicalDate: todayDate,
+            lastProcessedMessageId: maxProcessedId,
+            totalRuns: (meta?.totalRuns ?? 0) + 1,
+            lastProposalCount: writtenProposals.length,
+          },
+          nowMs,
+        )
+      }
+
+      return {
+        ok: true,
+        skipped: false,
+        mode: 'micro',
+        dryRun,
+        scope,
+        todayDate,
+        llmStatus,
+        degraded,
+        ...(llmError ? { llmError } : {}),
+        newMessagesCount: newMessages.length,
+        maxMessagesPerRun,
+        lastProcessedMessageId: !dryRun && llmStatus === 'ok' ? maxProcessedId : afterId,
+        nonPinnedCount,
+        maxProfileProposals,
+        maxProfileAdds,
+        proposals: accepted,
+        writtenProposals,
+        skippedReasons,
+      }
+    } finally {
+      inFlight = false
+      await releaseLock()
+    }
+  }
   async function runDream({
     scope = 'default',
     dryRun = false,
@@ -460,18 +985,7 @@ export function createDreamApi({
       const allBufferItems = bufferApi.listItems({ scope })
 
       // Stage 2: Gather
-      const nowMs = clock.now()
-      const cooldownMs = (config.dream?.rejectCooldownDays ?? 30) * 86_400_000
-      const openDreamItems = allBufferItems.filter(
-        item => item.source_type === 'dream' && (item.status === 'pending' || item.status === 'approved'),
-      )
-      const rejectedDreamItems = allBufferItems.filter(
-        item => item.source_type === 'dream' && item.status === 'rejected',
-      )
-      const activeRejectedDreamItems = rejectedDreamItems.filter((item) => {
-        const rejectedAt = Date.parse(item.updated_at || item.created_at || '')
-        return Number.isFinite(rejectedAt) && (nowMs - rejectedAt < cooldownMs)
-      })
+      const { nowMs, cooldownMs, openDreamItems, rejectedDreamItems, activeRejectedDreamItems } = buildBufferContext(allBufferItems)
 
       const profileTokens = estimateTokens(profileRaw)
       const maxProfileTokens = config.sections.profile.maxTokens
@@ -522,36 +1036,18 @@ export function createDreamApi({
             const instructionsBlock = config.dream?.instructions
               ? `\n用户定制整理目标（dream.instructions）：\n${config.dream.instructions}\n`
               : ''
-            const entitiesPromptSection = entities.length > 0
-              ? [
-                '',
-                '## 当前实体档案卡摘要（entities/）',
-                entities.slice(0, 40).map((e) => {
-                  const facts = (e.facts ?? []).filter(f => !f?.rawOnly).slice(0, 10)
-                  const factSummary = facts.length > 0
-                    ? facts.map(f => `[${f.id || 'no-id'}${f.pinned ? ' | pinned' : ''}] ${clipText(f.content, 180)}`).join('；')
-                    : '（暂无事实）'
-                  return `- ${e.name}${e.aliases?.length ? `（别名：${e.aliases.join('、')}）` : ''}：${factSummary}`
-                }).join('\n'),
-              ]
-              : []
-            const lessonsPromptSection = lessons.length > 0
-              ? ['', '## 当前避坑经验卡（lessons/）', lessons.slice(0, 30).map(l => clipText(l.raw, 1200)).join('\n\n')]
-              : []
-            const openDreamPromptSection = openDreamItems.length > 0
-              ? [
-                '',
-                '## 当前缓冲区待审 Dream 提案（勿重复生成同义建议）',
-                openDreamItems.slice(-25).map(item => `- (${item.op} -> ${item.target}${item.supersedes_id ? `:${item.supersedes_id}` : ''}) ${clipText(item.content, 160)}`).join('\n'),
-              ]
-              : []
-            const rejectedDreamPromptSection = activeRejectedDreamItems.length > 0
-              ? [
-                '',
-                '## 冷却期内已驳回提案（用户明确拒绝，勿换词重复提议）',
-                activeRejectedDreamItems.slice(-20).map(item => `- (${item.op} -> ${item.target}${item.supersedes_id ? `:${item.supersedes_id}` : ''}) ${clipText(item.content, 140)}${item.last_reason ? `（驳回原因：${clipText(item.last_reason, 60)}）` : ''}`).join('\n'),
-              ]
-              : []
+            const {
+              entitiesPromptSection,
+              lessonsPromptSection,
+              openDreamPromptSection,
+              rejectedDreamPromptSection,
+            } = buildSharedPromptSections({
+              entities,
+              lessons,
+              openDreamItems,
+              activeRejectedDreamItems,
+              includeLessons: true,
+            })
             const prompt = [
               `当前逻辑日期：${todayDate}`,
               `当前 PROFILE.md 占用：${profileTokens}/${maxProfileTokens} tokens（${Math.round(budgetRatio * 100)}%，预算压力=${diagnostics.budgetPressure}）`,
@@ -577,31 +1073,7 @@ export function createDreamApi({
               prompt,
               signal,
             })
-            const parsed = parseDreamJson(rawLlm)
-            const cleanTermList = val => (
-              Array.isArray(val) ? val.map(x => String(x ?? '').trim()).filter(Boolean) : undefined
-            )
-            for (const p of parsed) {
-              if (!p || typeof p !== 'object') continue
-              const aliases = cleanTermList(p.aliases)
-              const tags = cleanTermList(p.tags)
-              const triggers = cleanTermList(p.triggers)
-              llmCandidates.push({
-                channel: 'llm',
-                target: String(p.target ?? 'profile').trim(),
-                op: String(p.op ?? 'add').trim(),
-                targetId: typeof p.targetId === 'string' ? p.targetId.trim() : undefined,
-                section: typeof p.section === 'string' ? p.section.trim() : '其他长期事实',
-                content: String(p.content ?? '').trim(),
-                reason: typeof p.reason === 'string' ? p.reason.trim() : 'dream semantic consolidation',
-                evidenceAnchor: typeof p.evidenceAnchor === 'string' && p.evidenceAnchor.trim() !== '' ? p.evidenceAnchor.trim() : null,
-                conflict: p.conflict === true,
-                expires: typeof p.expires === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.expires.trim()) ? p.expires.trim() : undefined,
-                ...(aliases?.length ? { aliases } : {}),
-                ...(tags?.length ? { tags } : {}),
-                ...(triggers?.length ? { triggers } : {}),
-              })
-            }
+            llmCandidates.push(...parseNormalizedLlmProposals(rawLlm))
             llmStatus = 'ok'
           } catch (error) {
             llmStatus = 'failed'
@@ -612,224 +1084,22 @@ export function createDreamApi({
         }
       }
 
-      // Deterministic Post-Verification & Rate/Cooldown Guard
-      const skippedReasons = []
-      const verified = []
-      const seenKeysThisRun = new Set()
+      const { accepted, skippedReasons, nonPinnedCount, maxProfileProposals, maxProfileAdds } = verifyAndFilterCandidates({
+        candidates: [...ruleCandidates, ...llmCandidates],
+        profileEntries,
+        entities,
+        lessons,
+        openDreamItems,
+        rejectedDreamItems,
+        nowMs,
+        cooldownMs,
+      })
 
-      const existingProfileHashes = new Set(
-        profileEntries.map(e => normalizeContentForHash(e.content)).filter(Boolean),
-      )
-      const findEntityCard = (entName) => {
-        const slug = slugifyName(entName, 'ent')
-        return entities.find(e => (
-          e.name === entName
-          || e.slug === entName
-          || e.name.toLowerCase() === entName.toLowerCase()
-          || e.slug === slug
-        ))
-      }
-      const findLessonCard = (lessonName) => {
-        const targetSlug = slugifyName(lessonName, 'les')
-        return lessons.find(l => (
-          l.name === lessonName
-          || l.slug === lessonName
-          || l.name.toLowerCase() === lessonName.toLowerCase()
-          || l.slug === targetSlug
-        ))
-      }
+      const writtenProposals = dryRun
+        ? []
+        : await writeAcceptedProposals(accepted, { todayDate, scope, isMicro: false })
 
-      const isValidDreamTarget = (t) => (
-        t === 'profile'
-        || (t.startsWith('entity:') && t.slice('entity:'.length).trim().length > 0)
-        || (t.startsWith('lesson:') && t.slice('lesson:'.length).trim().length > 0)
-      )
-
-      const blockReasonForEntry = (entry, candidate, { checkAuthority = true } = {}) => {
-        if (!entry) return 'TARGET_NOT_FOUND'
-        if (entry.pinned) return 'PINNED_PROTECTED'
-        if (checkAuthority && candidate.channel === 'llm' && isHighAuthorityProfileEntry(entry, store) && candidate.conflict !== true) {
-          const evMsg = candidate.evidenceAnchor ? store.getMessageByAnchor(candidate.evidenceAnchor) : undefined
-          const hasVerifiedHumanEvidence = Boolean(evMsg && (evMsg.role === 'user' || evMsg.role === 'card'))
-          if (!hasVerifiedHumanEvidence) return 'AUTHORITY_PROTECTED'
-        }
-        return null
-      }
-
-      for (const candidate of [...ruleCandidates, ...llmCandidates]) {
-        const { target, op, targetId, content } = candidate
-        if (!isValidDreamTarget(target)) {
-          skippedReasons.push({ candidate, reason: 'INVALID_TARGET' })
-          continue
-        }
-        if (op !== 'add' && op !== 'replace' && op !== 'retire') {
-          skippedReasons.push({ candidate, reason: 'INVALID_OP' })
-          continue
-        }
-        if (!content) {
-          skippedReasons.push({ candidate, reason: 'EMPTY_CONTENT' })
-          continue
-        }
-        if (detectSecret(content).detected) {
-          skippedReasons.push({ candidate, reason: 'SECRET_DETECTED' })
-          continue
-        }
-        if (config?.guard?.blockPromptInjection !== false && detectPromptInjection(content).detected) {
-          skippedReasons.push({ candidate, reason: 'INJECTION_DETECTED' })
-          continue
-        }
-
-        if (op === 'add') {
-          const normHash = normalizeContentForHash(content)
-          if (normHash) {
-            if (target === 'profile' && existingProfileHashes.has(normHash)) {
-              skippedReasons.push({ candidate, reason: 'ALREADY_IN_PROFILE' })
-              continue
-            }
-            if (target.startsWith('entity:')) {
-              const ent = findEntityCard(target.slice('entity:'.length).trim())
-              if (ent?.facts?.some(f => !f?.rawOnly && normalizeContentForHash(f.content) === normHash)) {
-                skippedReasons.push({ candidate, reason: 'ALREADY_IN_ENTITY' })
-                continue
-              }
-            }
-            if (target.startsWith('lesson:')) {
-              const lesson = findLessonCard(target.slice('lesson:'.length).trim())
-              if (lesson?.entries?.some(e => !e?.rawOnly && normalizeContentForHash(e.content) === normHash)) {
-                skippedReasons.push({ candidate, reason: 'ALREADY_IN_LESSON' })
-                continue
-              }
-            }
-          }
-        }
-
-        if (target === 'profile' && (op === 'replace' || op === 'retire')) {
-          const entry = profileEntries.find(e => e.id === targetId)
-          const block = blockReasonForEntry(entry, candidate, { checkAuthority: true })
-          if (block) {
-            skippedReasons.push({ candidate, reason: block })
-            continue
-          }
-        }
-
-        if (target.startsWith('entity:') && (op === 'replace' || op === 'retire')) {
-          const entName = target.slice('entity:'.length).trim()
-          const ent = entities.find(e => e.name === entName || e.slug === entName)
-          const fact = ent?.facts?.find(f => f.id === targetId)
-          const block = blockReasonForEntry(fact, candidate, { checkAuthority: false })
-          if (block) {
-            skippedReasons.push({ candidate, reason: block })
-            continue
-          }
-        }
-
-        if (target.startsWith('lesson:') && (op === 'replace' || op === 'retire')) {
-          const lessonName = target.slice('lesson:'.length).trim()
-          const targetSlug = slugifyName(lessonName, 'les')
-          const lesson = lessons.find(l => (
-            l.name === lessonName
-            || l.slug === lessonName
-            || l.name.toLowerCase() === lessonName.toLowerCase()
-            || l.slug === targetSlug
-          ))
-          const entry = lesson?.entries?.find(e => !e.rawOnly && e.id === targetId)
-          const block = blockReasonForEntry(entry, candidate, { checkAuthority: true })
-          if (block) {
-            skippedReasons.push({ candidate, reason: block })
-            continue
-          }
-        }
-
-        const dreamKey = candidate.dreamKey
-          || (targetId ? `${target}:${op}:${targetId}` : `${target}:${op}:${computeContentHash(content)}`)
-
-        if (seenKeysThisRun.has(dreamKey)) {
-          skippedReasons.push({ candidate, reason: 'DUPLICATE_IN_RUN' })
-          continue
-        }
-
-        const alreadyOpen = openDreamItems.some(
-          item => item.dream_key === dreamKey || (targetId && item.target === target && item.supersedes_id === targetId),
-        )
-        if (alreadyOpen) {
-          skippedReasons.push({ candidate, reason: 'ALREADY_OPEN_IN_BUFFER' })
-          continue
-        }
-
-        const inCooldown = rejectedDreamItems.some((item) => {
-          const sameTarget = item.dream_key === dreamKey || (targetId && item.target === target && item.supersedes_id === targetId)
-          if (!sameTarget) return false
-          const rejectedAt = Date.parse(item.updated_at || item.created_at || '')
-          if (!Number.isFinite(rejectedAt)) return false
-          return nowMs - rejectedAt < cooldownMs
-        })
-        if (inCooldown) {
-          skippedReasons.push({ candidate, reason: 'REJECT_COOLDOWN' })
-          continue
-        }
-
-        seenKeysThisRun.add(dreamKey)
-        verified.push({ ...candidate, dreamKey })
-      }
-
-      // Enforce separate per-run limits on profile mutations (replace/retire) vs additions (add)
-      const nonPinnedCount = profileEntries.filter(e => !e.pinned).length
-      const maxProfileProposals = nonPinnedCount === 0
-        ? 0
-        : Math.max(1, Math.floor(nonPinnedCount * (config.dream?.maxChangeRatio ?? 0.2)))
-      const maxProfileAdds = Number.isInteger(config.dream?.maxAddPerRun) && config.dream.maxAddPerRun >= 0
-        ? config.dream.maxAddPerRun
-        : 5
-
-      let profileMutationCount = 0
-      let profileAddCount = 0
-      const accepted = []
-      for (const proposal of verified) {
-        if (proposal.target === 'profile') {
-          if (proposal.op === 'add') {
-            if (profileAddCount >= maxProfileAdds) {
-              skippedReasons.push({ candidate: proposal, reason: 'ADD_CAP_REACHED' })
-              continue
-            }
-            profileAddCount += 1
-          } else {
-            if (profileMutationCount >= maxProfileProposals) {
-              skippedReasons.push({ candidate: proposal, reason: 'RATIO_CAP_REACHED' })
-              continue
-            }
-            profileMutationCount += 1
-          }
-        }
-        accepted.push(proposal)
-      }
-
-      const writtenProposals = []
       if (!dryRun) {
-        for (const p of accepted) {
-          const created = await bufferApi.appendCreate({
-            logicalDate: todayDate,
-            scope,
-            sourceType: 'dream',
-            target: p.target,
-            op: p.op,
-            section: p.section || '其他长期事实',
-            content: p.content,
-            supersedesId: p.targetId ?? null,
-            anchor: p.evidenceAnchor ?? null,
-            pinned: false,
-            ...(p.aliases?.length ? { aliases: p.aliases } : {}),
-            ...(p.tags?.length ? { tags: p.tags } : {}),
-            ...(p.triggers?.length ? { triggers: p.triggers } : {}),
-            ...(p.expires ? { expires: p.expires } : {}),
-            dreamKey: p.dreamKey,
-            reason: p.reason,
-            conflict: p.conflict === true,
-            producer: p.channel === 'rule' ? 'dream-rule' : 'dream-llm',
-          })
-          if (!created.duplicate) {
-            writtenProposals.push(created)
-          }
-        }
 
         // Stage 4: Prune — best-effort rebuild missing history index months
         if (
@@ -904,5 +1174,8 @@ export function createDreamApi({
     shouldRunDream,
     runDream,
     getWatermark: (scope = 'default') => store.getMeta(metaKey(scope)),
+    shouldRunMicroDream,
+    runMicroDream,
+    getMicroWatermark: (scope = 'default') => store.getMeta(microMetaKey(scope)),
   }
 }

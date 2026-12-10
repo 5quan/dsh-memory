@@ -25,6 +25,11 @@ test('Schemastery Config defines volatile live switches with safe daily Dream de
   assert.equal(isVolatile(parsed.dream.maxJournalsPerRun), true)
   assert.equal(isVolatile(parsed.dream.llm.provider), true)
   assert.equal(isVolatile(parsed.dream.llm.model), true)
+  assert.equal(isVolatile(parsed.correction.semanticObserver), true)
+  assert.equal(isVolatile(parsed.dream.micro.enabled), true)
+  assert.equal(isVolatile(parsed.dream.micro.intervalHours), true)
+  assert.equal(isVolatile(parsed.dream.micro.minNewMessages), true)
+  assert.equal(isVolatile(parsed.dream.micro.maxMessagesPerRun), true)
   assert.equal(isVolatile(parsed.sections.profile.enabled), true)
   assert.equal(isVolatile(parsed.sections.lessons.enabled), true)
 
@@ -37,6 +42,11 @@ test('Schemastery Config defines volatile live switches with safe daily Dream de
   assert.equal(parsed.dream.minNewJournals.get(), 1)
   assert.equal(parsed.dream.maxJournalChars.get(), 8000)
   assert.equal(parsed.dream.maxJournalsPerRun.get(), 7)
+  assert.equal(parsed.correction.semanticObserver.get(), true)
+  assert.equal(parsed.dream.micro.enabled.get(), false)
+  assert.equal(parsed.dream.micro.intervalHours.get(), 1)
+  assert.equal(parsed.dream.micro.minNewMessages.get(), 4)
+  assert.equal(parsed.dream.micro.maxMessagesPerRun.get(), 40)
 
   const normalized = normalizeConfig(parsed)
   assert.equal(normalized.defaultMode, 'full')
@@ -50,6 +60,11 @@ test('Schemastery Config defines volatile live switches with safe daily Dream de
   assert.equal(normalized.dream.minNewJournals, 1)
   assert.equal(normalized.dream.maxJournalChars, 8000)
   assert.equal(normalized.dream.maxJournalsPerRun, 7)
+  assert.equal(normalized.correction.semanticObserver, true)
+  assert.equal(normalized.dream.micro.enabled, false)
+  assert.equal(normalized.dream.micro.intervalHours, 1)
+  assert.equal(normalized.dream.micro.minNewMessages, 4)
+  assert.equal(normalized.dream.micro.maxMessagesPerRun, 40)
   assert.equal(normalized.dream.llm.provider, undefined)
   assert.equal(normalized.dream.llm.model, undefined)
   assert.equal(normalized.llm.provider, undefined)
@@ -165,6 +180,13 @@ test('live volatile updates hot-reload switches in real Cordis without breaking 
   updateVolatile(rawSchemaConfig.dream.intervalHours, createVolatile(0))
   updateVolatile(rawSchemaConfig.dream.intervalDays, createVolatile(2))
   assert.equal(svc.getSettingsSnapshot().dream.intervalDays, 2)
+
+  updateVolatile(rawSchemaConfig.dream.micro.enabled, createVolatile(true))
+  updateVolatile(rawSchemaConfig.dream.micro.intervalHours, createVolatile(2))
+  updateVolatile(rawSchemaConfig.correction.semanticObserver, createVolatile(false))
+  assert.equal(svc.getSettingsSnapshot().dream.micro.enabled, true)
+  assert.equal(svc.getSettingsSnapshot().dream.micro.intervalHours, 2)
+  assert.equal(svc.getSettingsSnapshot().correction.semanticObserver, false)
 
   // 2. Toggling dream.enabled, briefing.enabled, correction.autoCapture, sections.lessons.enabled live
   // preserves frozen snapshot without invalidation!

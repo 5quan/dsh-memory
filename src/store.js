@@ -172,6 +172,19 @@ export function createMemoryStore(dbPath) {
     WHERE logical_date = ? AND scope = ?
     ORDER BY timestamp ASC, seq ASC, id ASC
   `)
+  const stmtMessagesAfterId = db.prepare(`
+    SELECT * FROM messages
+    WHERE logical_date = ? AND scope = ? AND id > ?
+    ORDER BY id ASC
+    LIMIT ?
+  `)
+  const stmtCountMessagesAfterId = db.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      SUM(CASE WHEN role IN ('user', 'card') THEN 1 ELSE 0 END) AS userCount
+    FROM messages
+    WHERE logical_date = ? AND scope = ? AND id > ?
+  `)
   const stmtLatestUserMsg = db.prepare(`
     SELECT * FROM messages
     WHERE session_id = ? AND role = 'user'
@@ -319,6 +332,21 @@ export function createMemoryStore(dbPath) {
 
   function getMessagesForDate(logicalDate, scope = 'default') {
     return stmtMessagesForDate.all(logicalDate, scope)
+  }
+
+  function listMessagesAfterId(logicalDate, afterId = 0, { scope = 'default', limit = 40 } = {}) {
+    const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 40
+    const safeAfter = Number.isInteger(afterId) && afterId > 0 ? afterId : 0
+    return stmtMessagesAfterId.all(logicalDate, scope, safeAfter, safeLimit)
+  }
+
+  function countMessagesAfterId(logicalDate, afterId = 0, { scope = 'default' } = {}) {
+    const safeAfter = Number.isInteger(afterId) && afterId > 0 ? afterId : 0
+    const row = stmtCountMessagesAfterId.get(logicalDate, scope, safeAfter)
+    return {
+      total: Number(row?.total ?? 0),
+      userCount: Number(row?.userCount ?? 0),
+    }
   }
 
   function getLatestUserMessage(sessionId) {
@@ -717,6 +745,8 @@ export function createMemoryStore(dbPath) {
     getMessageContext,
     hasAnchorForDate,
     getMessagesForDate,
+    listMessagesAfterId,
+    countMessagesAfterId,
     getLatestUserMessage,
     getLatestUserOrCardMessage,
     getMeta,

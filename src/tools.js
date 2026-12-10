@@ -1146,10 +1146,11 @@ export function createToolsApi({
 
     defineMemoryTool({
       name: 'memory_dream_now',
-      description: 'Manually trigger M4 Dream background consolidation (rule + optional LLM pass) to queue dedup, expiry, or conflict proposals into buffer without silently mutating PROFILE.md.',
+      description: 'Manually trigger M4 Dream background consolidation (daily deep Dream or intraday micro-Dream) to queue dedup, expiry, semantic correction, or durable memory proposals into buffer without silently mutating PROFILE.md.',
       parameters: {
         dryRun: { type: 'boolean', description: 'If true, preview proposals without writing to buffer or advancing Dream watermark.' },
         useLlm: { type: 'boolean', description: 'Whether to run semantic LLM pass alongside rules (defaults to config.dream.useLlm, which is true by default).' },
+        mode: { type: 'string', enum: ['daily', 'micro'], description: 'Dream mode: "daily" (default journal consolidation) or "micro" (intraday incremental message consolidation + semantic correction).' },
         scope: { type: 'string', description: 'Optional memory scope (default current session scope).' },
       },
       output: stringOutput,
@@ -1167,18 +1168,26 @@ export function createToolsApi({
           return `Cannot write Dream proposals while session mode is "${mode}".`
         }
         const scope = args.scope?.trim() || sessionScopeOf(sessionId)
-        const res = await dreamApi.runDream({
-          scope,
-          dryRun,
-          useLlm: typeof args.useLlm === 'boolean' ? args.useLlm : undefined,
-          force: true,
-          signal: exec.signal,
-        })
+        const dreamMode = args.mode === 'micro' ? 'micro' : 'daily'
+        const res = dreamMode === 'micro' && typeof dreamApi.runMicroDream === 'function'
+          ? await dreamApi.runMicroDream({
+            scope,
+            dryRun,
+            force: true,
+            signal: exec.signal,
+          })
+          : await dreamApi.runDream({
+            scope,
+            dryRun,
+            useLlm: typeof args.useLlm === 'boolean' ? args.useLlm : undefined,
+            force: true,
+            signal: exec.signal,
+          })
         if (res.skipped) {
-          return `Dream skipped: ${res.reason}.`
+          return `Dream${dreamMode === 'micro' ? ' (micro)' : ''} skipped: ${res.reason}.`
         }
         const header = [
-          `Dream ${dryRun ? 'dry-run' : 'completed'} for ${res.todayDate} (scope=${res.scope}, llm=${res.llmStatus}${res.degraded ? ', degraded/watermark-held' : ''}):`,
+          `Dream${dreamMode === 'micro' ? ' (micro)' : ''} ${dryRun ? 'dry-run' : 'completed'} for ${res.todayDate} (scope=${res.scope}, llm=${res.llmStatus}${res.degraded ? ', degraded/watermark-held' : ''}):`,
           `Accepted proposals: ${res.proposals.length} (written=${res.writtenProposals.length}, profile cap=${res.maxProfileProposals}, add cap=${res.maxProfileAdds} across ${res.nonPinnedCount} non-pinned entries).`,
         ]
         if (res.proposals.length > 0) {

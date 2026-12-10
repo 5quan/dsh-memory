@@ -122,6 +122,9 @@
   - 冲突保留 `[CONFLICT]` + `conflict: true`，无真实用户/卡片锚点证据不可覆盖 `manual`/`explicit` 等高权威条目（`AUTHORITY_PROTECTED`）；
   - 未关闭提案自动去重，用户驳回进入 `dream.rejectCooldownDays`（默认 30 天）冷却期，单次变更数受 `dream.maxChangeRatio`（默认 `0.2`，保底 1 条）限制；
   - 所有提案统一以 `source_type: 'dream'` 进缓冲区等待审核，绝不静默篡改画像。
+- **盘中小时级微梦（Micro-Dream）与 LLM 语义纠偏（`dream.micro.*` / `correction.semanticObserver`）**：
+  - 默认关闭（`dream.micro.enabled: false`），开启后按 `dream.micro.intervalHours`（默认 **1 小时**）与 `dream.micro.minNewMessages`（默认 **4 条**）增量读取当日 `archive.sqlite` 新消息（独立消息水位 `dream:micro:<scope>`，跨逻辑日自动清零）；
+  - 与 `correction.semanticObserver`（默认 `true`）联动捕捉隐式中文纠偏（需验证 `user`/`card` 真实锚点，否则降级为 `dream` 提案），仅写缓冲区不失效当日冻结前缀；也可通过 `memory_dream_now(mode: 'micro')` 手动触发。
 - **`retired.jsonl` 备份与 `memory_rollback`**：所有非遗忘的 `PROFILE.md` `replace`/`retire` 均将旧条追加备份至 `retired.jsonl`，随时可用 `memory_rollback(entryId)` 追加恢复并失效快照。
 
 ### 3.5 冷启动、每日晨报、9 层主动遗忘与无痕
@@ -149,7 +152,7 @@
 | **M3** | `memory_onboarding` | 查看冷启动状态、触发问卷、提交、跳过或重置初始画像 | `action` (`status`/`prompt`/`submit`/`skip`/`reset`), ... |
 | **M3** | `memory_briefing` | 拉取晨报摘要、批量/交互勾选确认或标记已送达 | `action` (`get`/`confirm`/`dismiss`), `approveIds?`, `rejectIds?`, `settleNow?`, `interactive?` |
 | **M4** | `memory_read_context` | 按 `chat://` 锚点行窗口展开前后 N 轮完整对话 | `anchor`, `before?`, `after?`, `maxCharsPerMessage?`, `maxTotalChars?` |
-| **M4** | `memory_dream_now` | 手动运行 Dream 规则/可选 LLM 整理提案（`dryRun` 可预览，失败不推水位） | `dryRun?`, `useLlm?`, `scope?` |
+| **M4** | `memory_dream_now` | 手动运行 Dream 规则/可选 LLM 整理提案（支持每日深梦 `daily` 与盘中微梦 `micro`，`dryRun` 可预览，失败不推水位） | `dryRun?`, `useLlm?`, `mode?` (`daily`/`micro`), `scope?` |
 | **M4** | `memory_rollback` | 基于 `retired.jsonl` 追加恢复被替换/淘汰的 `PROFILE.md` 条目 | `entryId` |
 | **M5** | `memory_lesson_manage` | 列出、读取、增改或删除 `lessons/` 避坑经验卡、`tags`/`triggers` 与 `status` | `action`, `name?`, `status?` (`active`/`archived`), `tags?`, `triggers?`, `content?`, `op?`, `supersedesId?`, `pinned?`, `expires?`, `force?` |
 
@@ -181,6 +184,7 @@
 | `retrieval.vector.dimensions` / `rrfK` / `minScore` | `128` / `60` / `0.12` | `.volatile()` | 本地哈希嵌入维度、RRF 平滑常数与余弦相似度门槛 |
 | `guard.blockPromptInjection` | `true` | `.volatile()` | 写入侧高置信度提示词注入 / 记忆投毒拦截开关 |
 | `correction.autoCapture` | `true` | `.volatile()` | 轻量规则自动捕获用户纠偏开关 |
+| `correction.semanticObserver` | `true` | `.volatile()` | 盘中微梦运行时是否启用 LLM 语义纠偏观察者 |
 | `correction.defaultSection` | `'长期规矩与边界'` | `.volatile()` | 自动捕获纠偏默认写入分节 |
 | `dream.enabled` | `true` | `.volatile()` | 做梦后台整理总开关 |
 | `dream.useLlm` | **`true`** | `.volatile()` | 做梦 LLM 语义层开关（默认开启，无可用模型时平滑降级为纯规则通道） |
@@ -193,6 +197,10 @@
 | `dream.maxJournalsPerRun` | `7` | `.volatile()` | 单次 Dream 最多纳入的近期日报篇数（`1..30`） |
 | `dream.rejectCooldownDays` | `30` | `.volatile()` | 被驳回 Dream 提案的冷却天数 |
 | `dream.instructions` | `''` | `.volatile()` | 可选自然语言做梦整理关注目标 |
+| `dream.micro.enabled` | **`false`** | `.volatile()` | 盘中小时级微梦开关（按当日消息水位增量整理并捕捉语义纠偏） |
+| `dream.micro.intervalHours` | `1` | `.volatile()` | 盘中微梦触发间隔小时数（`0.5..24`） |
+| `dream.micro.minNewMessages` | `4` | `.volatile()` | 触发盘中微梦所需当日新增消息数（且至少 1 条用户/卡片消息） |
+| `dream.micro.maxMessagesPerRun` | `40` | `.volatile()` | 单次盘中微梦最多纳入的当日增量消息条数（`5..100`） |
 | `digest.llm.provider` / `digest.llm.model` | `''` | `.volatile()` | 日结（Digest）专用模型覆盖（优先级：`digest.llm` → `llm` → 默认模型） |
 | `dream.llm.provider` / `dream.llm.model` | `''` | `.volatile()` | 做梦（Dream）专用模型覆盖（优先级：`dream.llm` → `llm` → 默认模型） |
 | `sections.profile` | `true` / `2000` | `.volatile()` | 核心画像冻结注入开关与 Token 上限 |

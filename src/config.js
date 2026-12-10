@@ -66,8 +66,9 @@ export const Config = z.object({
   }).description('写入侧安全拦截'),
   correction: z.object({
     autoCapture: z.boolean().default(true).volatile().description('是否启用轻量规则自动捕获用户纠偏写入当日缓冲区'),
+    semanticObserver: z.boolean().default(true).volatile().description('盘中微梦运行时是否启用 LLM 语义纠偏观察者（弥补正则盲区，捕获隐性偏好与边界变更）'),
     defaultSection: z.string().default('长期规矩与边界').volatile().description('自动捕获纠偏条目的默认 PROFILE.md 分节'),
-  }).description('轻量纠偏自动捕获'),
+  }).description('轻量与语义纠偏捕获'),
   dream: z.object({
     enabled: z.boolean().default(true).volatile().description('是否启用后台 Dream 整理（关闭后自动做梦完全停用）'),
     useLlm: z.boolean().default(true).volatile().description('做梦时是否启用 LLM 语义整理（默认开启；无可用模型时自动降级为纯规则层）'),
@@ -80,6 +81,12 @@ export const Config = z.object({
     maxJournalsPerRun: z.number().step(1).min(1).max(30).default(7).volatile().description('单次 Dream 最多纳入的近期日报篇数'),
     rejectCooldownDays: z.number().step(1).min(0).default(30).volatile().description('用户驳回某 Dream 提案后的免重提冷却天数'),
     instructions: z.string().default('').volatile().description('可选自然语言做梦整理目标（告知关注重点）'),
+    micro: z.object({
+      enabled: z.boolean().default(false).volatile().description('是否启用盘中小时级微梦（按当日消息水位增量整理并捕捉隐性语义纠偏，默认关闭按需开启）'),
+      intervalHours: z.number().step(0.5).min(0.5).max(24).default(1).volatile().description('盘中微梦触发间隔小时数（默认 1=每小时）'),
+      minNewMessages: z.number().step(1).min(1).max(100).default(4).volatile().description('触发一次盘中微梦所需的当日新增消息数阈值（且至少包含 1 条用户/卡片消息）'),
+      maxMessagesPerRun: z.number().step(1).min(5).max(100).default(40).volatile().description('单次盘中微梦最多纳入的当日增量消息条数'),
+    }).description('盘中小时级微梦（Micro-Dream）'),
     llm: z.object({
       provider: z.string().default('').volatile().description('做梦（Dream）专用模型提供方（留空回退通用 llm 或默认模型）'),
       model: z.string().default('').volatile().description('做梦（Dream）专用模型 ID（留空回退通用 llm 或默认模型）'),
@@ -242,6 +249,7 @@ export function normalizeConfig(raw = {}) {
   const rawGuard = unwrap(src.guard) ?? {}
   const rawCorrection = unwrap(src.correction) ?? {}
   const rawDream = unwrap(src.dream) ?? {}
+  const rawDreamMicro = unwrap(rawDream.micro) ?? {}
   const rawDreamLlm = unwrap(rawDream.llm) ?? {}
   const rawLlm = unwrap(src.llm) ?? {}
 
@@ -312,6 +320,7 @@ export function normalizeConfig(raw = {}) {
   defineLiveField(config.guard, 'blockPromptInjection', rawGuard.blockPromptInjection, v => boolOr(v, true))
 
   defineLiveField(config.correction, 'autoCapture', rawCorrection.autoCapture, v => boolOr(v, true))
+  defineLiveField(config.correction, 'semanticObserver', rawCorrection.semanticObserver, v => boolOr(v, true))
   defineLiveField(config.correction, 'defaultSection', rawCorrection.defaultSection, v => stringOr(v, '长期规矩与边界'))
 
   defineLiveField(config.digest.llm, 'provider', rawDigestLlm.provider, optionalNonEmptyString)
@@ -339,6 +348,20 @@ export function normalizeConfig(raw = {}) {
   })
   defineLiveField(config.dream, 'rejectCooldownDays', rawDream.rejectCooldownDays, v => nonNegativeInt(v, 30))
   defineLiveField(config.dream, 'instructions', rawDream.instructions, v => trimmedString(v, ''))
+  config.dream.micro = {}
+  defineLiveField(config.dream.micro, 'enabled', rawDreamMicro.enabled, v => boolOr(v, false))
+  defineLiveField(config.dream.micro, 'intervalHours', rawDreamMicro.intervalHours, v => {
+    const n = positiveNumber(v, 1)
+    return Math.min(Math.max(n, 0.5), 24)
+  })
+  defineLiveField(config.dream.micro, 'minNewMessages', rawDreamMicro.minNewMessages, v => {
+    const n = positiveInt(v, 4)
+    return Math.min(Math.max(n, 1), 100)
+  })
+  defineLiveField(config.dream.micro, 'maxMessagesPerRun', rawDreamMicro.maxMessagesPerRun, v => {
+    const n = positiveInt(v, 40)
+    return Math.min(Math.max(n, 5), 100)
+  })
   config.dream.llm = {}
   defineLiveField(config.dream.llm, 'provider', rawDreamLlm.provider, optionalNonEmptyString)
   defineLiveField(config.dream.llm, 'model', rawDreamLlm.model, optionalNonEmptyString)
@@ -392,6 +415,7 @@ export function snapshotLiveConfig(config) {
     },
     correction: {
       autoCapture: config.correction.autoCapture,
+      semanticObserver: config.correction.semanticObserver,
       defaultSection: config.correction.defaultSection,
     },
     dream: {
@@ -406,6 +430,12 @@ export function snapshotLiveConfig(config) {
       maxJournalsPerRun: config.dream.maxJournalsPerRun,
       rejectCooldownDays: config.dream.rejectCooldownDays,
       instructions: config.dream.instructions,
+      micro: {
+        enabled: config.dream.micro.enabled,
+        intervalHours: config.dream.micro.intervalHours,
+        minNewMessages: config.dream.micro.minNewMessages,
+        maxMessagesPerRun: config.dream.micro.maxMessagesPerRun,
+      },
       llm: {
         provider: config.dream.llm.provider ?? null,
         model: config.dream.llm.model ?? null,

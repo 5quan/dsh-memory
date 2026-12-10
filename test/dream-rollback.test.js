@@ -552,3 +552,137 @@ test('daily Dream injects entity IDs, open & rejected buffer context, and dedupl
   assert.equal(sentPrompt.includes('被用户驳回的 Dream 提案示例'), true)
   assert.equal(sentPrompt.includes('暂不需要'), true)
 })
+
+test('micro-Dream runs incrementally by message watermark, captures semantic corrections with anti-spoofing, preserves frozen snapshots, and integrates with rollover & tool', async (t) => {
+  let failMicro = false
+  let customProposals = null
+  const env = setupDreamEnv(t, {
+    dreamConfig: {
+      intervalDays: 1,
+      minNewJournals: 1,
+      micro: {
+        enabled: true,
+        intervalHours: 1,
+        minNewMessages: 4,
+        maxMessagesPerRun: 40,
+      },
+    },
+    llmHandler: async () => {
+      if (failMicro) throw new Error('micro outage')
+      if (customProposals) return JSON.stringify({ proposals: customProposals })
+      return JSON.stringify({
+        proposals: [
+          {
+            kind: 'correction',
+            target: 'profile',
+            op: 'add',
+            section: '沟通与工作偏好',
+            content: '我更习惯先看架构图再看代码细节',
+            reason: 'implicit preference shift',
+            evidenceAnchor: 'chat://2026-11-25#main#1',
+          },
+          {
+            kind: 'correction',
+            target: 'profile',
+            op: 'add',
+            section: '沟通与工作偏好',
+            content: '假借 assistant 锚点的提案应被降级为 dream 来源',
+            reason: 'spoofed correction anchor test',
+            evidenceAnchor: 'chat://2026-11-25#main#2',
+          },
+          {
+            kind: 'dream',
+            target: 'entity:Apollo',
+            op: 'add',
+            content: '核心编排服务，运行在 3085 端口',
+            aliases: ['ApolloEngine'],
+            reason: 'active project mentioned today',
+          },
+        ],
+      })
+    },
+  })
+
+  await profileApi.applyProfileMutation(env.dir, {
+    op: 'add',
+    section: '基本信息',
+    content: '既有锁定画像基线',
+    added: '2026-11-20',
+    source: 'manual',
+  })
+  const frozenBefore = env.contextApi.sectionFor('sess-micro')
+  assert.equal(frozenBefore.includes('既有锁定画像基线'), true)
+
+  const t0 = Date.parse('2026-11-25T10:00:00+08:00')
+  env.setNow(t0)
+  env.rolloverApi.touchActivity(t0)
+
+  // Only 2 messages -> below minNewMessages=4
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 1, role: 'user', text: '其实我更习惯先看架构图再看代码细节。', timestamp: t0 + 1000, anchor: 'chat://2026-11-25#main#1' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 2, role: 'assistant', text: '好的，明白。', timestamp: t0 + 2000, anchor: 'chat://2026-11-25#main#2' })
+  assert.equal(env.dreamApi.shouldRunMicroDream(), false)
+
+  // Reach 4 messages -> eligible via rollover even when pendingDates=0
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 3, role: 'user', text: '顺便 Apollo 服务端口是 3085。', timestamp: t0 + 3000, anchor: 'chat://2026-11-25#main#3' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 4, role: 'assistant', text: '记下了 Apollo 3085。', timestamp: t0 + 4000, anchor: 'chat://2026-11-25#main#4' })
+  assert.equal(env.dreamApi.shouldRunMicroDream(), true)
+
+  // LLM failure holds micro watermark
+  failMicro = true
+  const failedMicro = await env.dreamApi.runMicroDream({ scope: 'default', dryRun: false })
+  assert.equal(failedMicro.llmStatus, 'failed')
+  assert.equal(failedMicro.degraded, true)
+  assert.equal(env.dreamApi.getMicroWatermark('default'), undefined)
+  failMicro = false
+
+  // Trigger through rollover on active day (microDream runs without daily Dream)
+  const rolloverRes = await env.rolloverApi.checkAndRollover({ isStartup: false })
+  assert.ok(rolloverRes.microDream)
+  assert.equal(rolloverRes.microDream.llmStatus, 'ok')
+  assert.equal(rolloverRes.microDream.writtenProposals.length, 3)
+
+  const verifiedCorr = rolloverRes.microDream.writtenProposals.find(p => p.content.includes('先看架构图'))
+  assert.equal(verifiedCorr.source_type, 'correction')
+  assert.equal(verifiedCorr.producer, 'micro-dream-correction')
+
+  const downgradedCorr = rolloverRes.microDream.writtenProposals.find(p => p.content.includes('假借 assistant 锚点'))
+  assert.equal(downgradedCorr.source_type, 'dream')
+  assert.equal(downgradedCorr.producer, 'micro-dream')
+
+  // Frozen snapshot must NOT be invalidated by Micro-Dream buffer writes
+  assert.equal(env.contextApi.hasSnapshot('sess-micro', '2026-11-25'), true)
+  assert.equal(env.contextApi.sectionFor('sess-micro'), frozenBefore)
+
+  // Daily dream watermark must remain completely untouched by micro-Dream
+  assert.equal(env.dreamApi.getWatermark('default'), undefined)
+  const microWm = env.dreamApi.getMicroWatermark('default')
+  assert.equal(microWm.totalRuns, 1)
+  assert.equal(microWm.lastLogicalDate, '2026-11-25')
+  assert.equal(microWm.lastProcessedMessageId, 4)
+
+  // Within intervalHours=1 -> gated out even with new messages; after +65m -> eligible again and sees only new messages
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 5, role: 'user', text: '第 5 条消息', timestamp: t0 + 10 * 60_000, anchor: 'chat://2026-11-25#main#5' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 6, role: 'assistant', text: '第 6 条回复', timestamp: t0 + 11 * 60_000, anchor: 'chat://2026-11-25#main#6' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 7, role: 'user', text: '第 7 条消息', timestamp: t0 + 12 * 60_000, anchor: 'chat://2026-11-25#main#7' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-25', seq: 8, role: 'assistant', text: '第 8 条回复', timestamp: t0 + 13 * 60_000, anchor: 'chat://2026-11-25#main#8' })
+  env.setNow(t0 + 30 * 60_000)
+  assert.equal(env.dreamApi.shouldRunMicroDream(), false)
+
+  env.setNow(t0 + 65 * 60_000)
+  assert.equal(env.dreamApi.shouldRunMicroDream(), true)
+  customProposals = []
+  const toolOut = await env.runTool('memory_dream_now', { mode: 'micro', dryRun: true })
+  assert.equal(toolOut.includes('Dream (micro) dry-run for 2026-11-25'), true)
+  const sentIncremental = env.llmRequests.at(-1).messages[0].content[0].text
+  assert.equal(sentIncremental.includes('第 5 条消息'), true)
+  assert.equal(sentIncremental.includes('其实我更习惯先看架构图'), false)
+
+  // Next logical day resets message watermark cursor cleanly
+  const nextDay = Date.parse('2026-11-26T09:00:00+08:00')
+  env.setNow(nextDay)
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-26', seq: 9, role: 'user', text: '新一天第 1 条', timestamp: nextDay, anchor: 'chat://2026-11-26#main#9' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-26', seq: 10, role: 'assistant', text: '新一天第 2 条', timestamp: nextDay + 1000, anchor: 'chat://2026-11-26#main#10' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-26', seq: 11, role: 'user', text: '新一天第 3 条', timestamp: nextDay + 2000, anchor: 'chat://2026-11-26#main#11' })
+  env.store.insertMessage({ sessionId: 'main', logicalDate: '2026-11-26', seq: 12, role: 'assistant', text: '新一天第 4 条', timestamp: nextDay + 3000, anchor: 'chat://2026-11-26#main#12' })
+  assert.equal(env.dreamApi.shouldRunMicroDream(), true)
+})

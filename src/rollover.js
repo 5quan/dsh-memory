@@ -80,12 +80,29 @@ export function createRolloverApi({
     }
   }
 
+  async function maybeRunMicroDream(isStartup, scope) {
+    if (isStartup || !dreamApi?.shouldRunMicroDream || !dreamApi?.runMicroDream) return null
+    try {
+      if (!dreamApi.shouldRunMicroDream({ scope })) return null
+      return await dreamApi.runMicroDream({ scope, dryRun: false })
+    } catch (error) {
+      warn('dsh-memory: micro dream run failed: %s', error?.message ?? error)
+      return { ok: false, error: error?.message ?? String(error) }
+    }
+  }
+
   async function processPendingDates({ isStartup = false, scope = 'default' } = {}) {
     const today = currentLogicalDate()
     const pendingDates = store.listPendingRolloverDates(today, scope)
     if (pendingDates.length === 0) {
       const dream = await maybeRunDream(isStartup, scope)
-      return { rolledOver: [], failed: [], ...(dream ? { dream } : {}) }
+      const microDream = dream ? null : await maybeRunMicroDream(isStartup, scope)
+      return {
+        rolledOver: [],
+        failed: [],
+        ...(dream ? { dream } : {}),
+        ...(microDream ? { microDream } : {}),
+      }
     }
 
     if (!isStartup && !isIdleEnough()) {
