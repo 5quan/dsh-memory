@@ -46,6 +46,8 @@ export const Config = z.object({
     maxItemsPerBriefing: z.number().step(1).min(1).default(8).volatile().description('单次晨报最多展示的待确认条目数量'),
     minPendingToPrompt: z.number().step(1).min(0).default(1).volatile().description('附带人工审批交互提示所需的最小待确认条目数'),
     cooldownDays: z.number().step(1).min(1).default(1).volatile().description('晨报推送最小间隔天数（1=每日一次）'),
+    commitmentLookaheadDays: z.number().step(1).min(0).max(30).default(3).volatile().description('晨报提前预警几天内即将到期的未闭环承诺（默认 3 天）'),
+    commitmentStaleDays: z.number().step(1).min(1).max(60).default(7).volatile().description('无明确截止日期的未闭环承诺几天后标记为沉睡提醒（默认 7 天）'),
   }).description('每日记忆晨报'),
   tools: z.object({
     profile: z.union([
@@ -81,6 +83,8 @@ export const Config = z.object({
     maxJournalsPerRun: z.number().step(1).min(1).max(30).default(7).volatile().description('单次 Dream 最多纳入的近期日报篇数'),
     rejectCooldownDays: z.number().step(1).min(0).default(30).volatile().description('用户驳回某 Dream 提案后的免重提冷却天数'),
     instructions: z.string().default('').volatile().description('可选自然语言做梦整理目标（告知关注重点）'),
+    trackCommitments: z.boolean().default(true).volatile().description('做梦与微梦时是否自动提取并闭环未完成承诺（承诺雷达）'),
+    goalDriftAuditDays: z.number().step(1).min(0).max(30).default(7).volatile().description('周期性目标偏航审计间隔天数（0 表示关闭；默认 7 天对比一次近期精力与核心目标）'),
     micro: z.object({
       enabled: z.boolean().default(false).volatile().description('是否启用盘中小时级微梦（按当日消息水位增量整理并捕捉隐性语义纠偏，默认关闭按需开启）'),
       intervalHours: z.number().step(0.5).min(0.5).max(24).default(1).volatile().description('盘中微梦触发间隔小时数（默认 1=每小时）'),
@@ -304,6 +308,8 @@ export function normalizeConfig(raw = {}) {
   defineLiveField(config.briefing, 'maxItemsPerBriefing', rawBriefing.maxItemsPerBriefing, v => positiveInt(v, 8))
   defineLiveField(config.briefing, 'minPendingToPrompt', rawBriefing.minPendingToPrompt, v => nonNegativeInt(v, 1))
   defineLiveField(config.briefing, 'cooldownDays', rawBriefing.cooldownDays, v => positiveInt(v, 1))
+  defineLiveField(config.briefing, 'commitmentLookaheadDays', rawBriefing.commitmentLookaheadDays, v => Math.min(nonNegativeInt(v, 3), 30))
+  defineLiveField(config.briefing, 'commitmentStaleDays', rawBriefing.commitmentStaleDays, v => Math.min(positiveInt(v, 7), 60))
 
   defineLiveField(config.tools, 'profile', rawTools.profile, v => (VALID_TOOL_PROFILES.has(v) ? v : 'compact'))
 
@@ -348,6 +354,8 @@ export function normalizeConfig(raw = {}) {
   })
   defineLiveField(config.dream, 'rejectCooldownDays', rawDream.rejectCooldownDays, v => nonNegativeInt(v, 30))
   defineLiveField(config.dream, 'instructions', rawDream.instructions, v => trimmedString(v, ''))
+  defineLiveField(config.dream, 'trackCommitments', rawDream.trackCommitments, v => boolOr(v, true))
+  defineLiveField(config.dream, 'goalDriftAuditDays', rawDream.goalDriftAuditDays, v => Math.min(nonNegativeInt(v, 7), 30))
   config.dream.micro = {}
   defineLiveField(config.dream.micro, 'enabled', rawDreamMicro.enabled, v => boolOr(v, false))
   defineLiveField(config.dream.micro, 'intervalHours', rawDreamMicro.intervalHours, v => {
@@ -398,6 +406,8 @@ export function snapshotLiveConfig(config) {
       maxItemsPerBriefing: config.briefing.maxItemsPerBriefing,
       minPendingToPrompt: config.briefing.minPendingToPrompt,
       cooldownDays: config.briefing.cooldownDays,
+      commitmentLookaheadDays: config.briefing.commitmentLookaheadDays,
+      commitmentStaleDays: config.briefing.commitmentStaleDays,
     },
     tools: {
       profile: config.tools.profile,
@@ -430,6 +440,8 @@ export function snapshotLiveConfig(config) {
       maxJournalsPerRun: config.dream.maxJournalsPerRun,
       rejectCooldownDays: config.dream.rejectCooldownDays,
       instructions: config.dream.instructions,
+      trackCommitments: config.dream.trackCommitments,
+      goalDriftAuditDays: config.dream.goalDriftAuditDays,
       micro: {
         enabled: config.dream.micro.enabled,
         intervalHours: config.dream.micro.intervalHours,

@@ -207,6 +207,7 @@ export function createMemoryStore(dbPath) {
   `)
   const stmtDeleteMeta = db.prepare('DELETE FROM memory_meta WHERE key = ?')
   const stmtDeleteMetaPrefix = db.prepare("DELETE FROM memory_meta WHERE key LIKE ? ESCAPE '\\'")
+  const stmtListMetaPrefix = db.prepare("SELECT key, value, updated_at FROM memory_meta WHERE key LIKE ? ESCAPE '\\'")
   const stmtListDates = db.prepare(`
     SELECT DISTINCT logical_date FROM messages
     WHERE scope = ?
@@ -381,6 +382,15 @@ export function createMemoryStore(dbPath) {
   function deleteMetaByPrefix(prefix) {
     const escaped = `${String(prefix).replace(/[\\%_]/g, char => `\\${char}`)}%`
     return stmtDeleteMetaPrefix.run(escaped).changes
+  }
+
+  function listMetaByPrefix(prefix) {
+    const escaped = `${String(prefix).replace(/[\\%_]/g, char => `\\${char}`)}%`
+    return stmtListMetaPrefix.all(escaped).map((row) => {
+      let value
+      try { value = JSON.parse(row.value) } catch { value = undefined }
+      return { key: row.key, value, updatedAt: row.updated_at }
+    })
   }
 
   function listDatesWithMessages(scope = 'default') {
@@ -753,6 +763,7 @@ export function createMemoryStore(dbPath) {
     setMeta,
     deleteMeta,
     deleteMetaByPrefix,
+    listMetaByPrefix,
     listDatesWithMessages,
     searchMessages,
     getSessionState,

@@ -97,6 +97,7 @@ export function createToolsApi({
   lessonApi,
   onboardingApi,
   briefingApi,
+  commitmentsApi,
   profileApi = defaultProfileApi,
   dreamApi,
   vectorApi,
@@ -708,6 +709,14 @@ export function createToolsApi({
           })
           : { purgedCount: 0 }
 
+        const clearedCommitments = commitmentsApi?.forgetCommitments
+          ? commitmentsApi.forgetCommitments({
+            anchors: anchorsToReject,
+            date: cleanDate,
+            keyword: cleanKeyword,
+          })
+          : { removedCount: 0 }
+
         contextApi.invalidateSnapshots()
 
         return [
@@ -719,6 +728,7 @@ export function createToolsApi({
           `Redacted ${redactedHistory.updatedMonths.length} history month(s)${redactedHistory.updatedMonths.length > 0 ? `: ${redactedHistory.updatedMonths.join(', ')}` : ''}.`,
           `Removed ${redactedProfile.removedIds.length} profile entry(s)${redactedProfile.skippedPinnedIds.length > 0 ? ` (skipped pinned: ${redactedProfile.skippedPinnedIds.join(', ')}; pass force=true to delete)` : ''}.`,
           `Purged ${purgedRetired.purgedCount} retired record(s).`,
+          `Cleared ${clearedCommitments.removedCount} commitment(s).`,
         ].join(' ')
       },
     }),
@@ -1068,18 +1078,23 @@ export function createToolsApi({
 
     defineMemoryTool({
       name: 'memory_briefing',
-      description: 'Fetch daily morning briefing summary (yesterday journal highlights + pending buffer items), interactively or batch confirm/reject items, or dismiss today briefing.',
+      description: 'Fetch daily morning briefing summary (yesterday journal highlights + pending buffer items + commitment radar + goal drift audit), interactively or batch confirm/reject items, dismiss today briefing, or manage open-loop commitments.',
       parameters: {
-        action: { type: 'string', enum: ['get', 'confirm', 'dismiss'], required: true, description: 'Briefing action.' },
+        action: { type: 'string', enum: ['get', 'confirm', 'dismiss', 'commitments', 'add_commitment', 'close_commitment', 'dismiss_commitment'], required: true, description: 'Briefing or commitment radar action.' },
         date: { type: 'string', description: 'Optional logical date (YYYY-MM-DD).' },
         approveIds: { type: 'array', items: { type: 'string' }, description: 'Buffer item IDs to approve.' },
         rejectIds: { type: 'array', items: { type: 'string' }, description: 'Buffer item IDs to reject.' },
         settleNow: { type: 'boolean', description: 'If true on confirm, immediately settle approved items into PROFILE.md/entities and refresh snapshots.' },
         interactive: { type: 'boolean', description: 'If true on confirm without explicit IDs, invoke host userQuestions multi-select card when available.' },
-        reason: { type: 'string', description: 'Optional confirmation reason.' },
+        reason: { type: 'string', description: 'Optional confirmation or commitment status reason.' },
+        commitmentSummary: { type: 'string', description: 'Commitment description when action="add_commitment".' },
+        dueDate: { type: 'string', description: 'Optional YYYY-MM-DD deadline when action="add_commitment".' },
+        owner: { type: 'string', enum: ['user', 'assistant', 'other'], description: 'Commitment owner when action="add_commitment".' },
+        counterparty: { type: 'string', description: 'Optional person/project counterparty.' },
+        commitmentIds: { type: 'array', items: { type: 'string' }, description: 'Commitment IDs (cmt_*) for close_commitment / dismiss_commitment.' },
       },
       output: stringOutput,
-      isConcurrencySafe: args => args?.action === 'get',
+      isConcurrencySafe: args => args?.action === 'get' || args?.action === 'commitments',
       async execute(args, exec) {
         const sessionId = exec.agent?.id
         const mode = effectiveModeOf(sessionId)
@@ -1091,13 +1106,49 @@ export function createToolsApi({
         }
         const scope = sessionScopeOf(sessionId)
 
+        if (args.action === 'commitments') {
+          if (!commitmentsApi) return 'Commitment radar is not available.'
+          const items = commitmentsApi.listCommitments({ scope, statuses: ['open'], todayDate: args.date?.trim() || undefined })
+          if (items.length === 0) return `No open commitments for scope="${scope}".`
+          return [
+            `Open commitments (${items.length}, scope=${scope}):`,
+            ...items.map(c => `- [${c.id}] (${c.urgency}${c.dueDate ? `, due=${c.dueDate}` : ''}, owner=${c.owner}) ${c.summary}${c.anchor ? ` [${c.anchor}]` : ''}`),
+          ].join('\n')
+        }
+
         if (args.action === 'get') {
           const briefing = briefingApi.getMorningBriefing({ date: args.date?.trim() || undefined, scope })
-          return `${briefing.markdown}\n\n[alreadyDelivered=${briefing.alreadyDelivered}, pending=${briefing.buffer.totalPending}, approved=${briefing.buffer.totalApproved}]`
+          return `${briefing.markdown}\n\n[alreadyDelivered=${briefing.alreadyDelivered}, pending=${briefing.buffer.totalPending}, approved=${briefing.buffer.totalApproved}, openCommitments=${briefing.commitments?.totalOpen ?? 0}]`
         }
 
         if (mode !== 'full') {
           return `Cannot modify briefing/buffer state while session mode is "${mode}".`
+        }
+
+        if (args.action === 'add_commitment') {
+          if (!commitmentsApi) return 'Commitment radar is not available.'
+          const res = commitmentsApi.upsertCommitment({
+            scope,
+            owner: args.owner || 'user',
+            counterparty: args.counterparty || '',
+            summary: args.commitmentSummary || '',
+            dueDate: args.dueDate || null,
+            source: 'manual-tool',
+          })
+          if (!res.ok) return `Failed to add commitment: ${res.reason}.`
+          return res.duplicate
+            ? `Matched existing open commitment ${res.item.id}${res.updated ? ' (updated deadline/metadata)' : ''}: ${res.item.summary}`
+            : `Added commitment ${res.item.id}: ${res.item.summary}${res.item.dueDate ? ` (due ${res.item.dueDate})` : ''}`
+        }
+
+        if (args.action === 'close_commitment' || args.action === 'dismiss_commitment') {
+          if (!commitmentsApi) return 'Commitment radar is not available.'
+          const nextStatus = args.action === 'close_commitment' ? 'done' : 'dismissed'
+          const res = commitmentsApi.updateCommitmentStatus(args.commitmentIds, nextStatus, {
+            scope,
+            reason: args.reason || '',
+          })
+          return `Updated ${res.updated.length} commitment(s) to "${nextStatus}" (${res.updated.join(', ') || 'none'})${res.notFound.length > 0 ? `; not found: ${res.notFound.join(', ')}` : ''}.`
         }
 
         if (args.action === 'dismiss') {

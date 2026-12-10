@@ -15,6 +15,7 @@ export function createPublicService({
   lessonApi,
   briefingApi,
   onboardingApi,
+  commitmentsApi,
   vectorApi,
   clock = { now: () => Date.now() },
 }) {
@@ -239,6 +240,22 @@ export function createPublicService({
     return vectorApi ? vectorApi.reindexAll(options) : { total: 0, updated: 0, removed: 0 }
   }
 
+  function listCommitments(options = {}) {
+    return commitmentsApi ? commitmentsApi.listCommitments(options) : []
+  }
+
+  function upsertCommitment(input = {}) {
+    return commitmentsApi ? commitmentsApi.upsertCommitment(input) : { ok: false, reason: 'UNAVAILABLE' }
+  }
+
+  function updateCommitmentStatus(ids, status, options = {}) {
+    return commitmentsApi ? commitmentsApi.updateCommitmentStatus(ids, status, options) : { ok: false, updated: [], notFound: [] }
+  }
+
+  function getGoalDriftAudit(options = {}) {
+    return commitmentsApi ? commitmentsApi.getLatestGoalDriftAudit(options) : null
+  }
+
   return Object.freeze({
     contractVersion: 1,
     serviceName: SERVICE_NAME,
@@ -262,6 +279,10 @@ export function createPublicService({
     getScene,
     setScene,
     reindexVectors,
+    listCommitments,
+    upsertCommitment,
+    updateCommitmentStatus,
+    getGoalDriftAudit,
     getSettingsSnapshot: () => snapshotLiveConfig(config),
   })
 }

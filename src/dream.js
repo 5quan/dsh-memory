@@ -131,6 +131,9 @@ const DREAM_SYSTEM_PROMPT = `你是一个严谨而有洞察力的个人记忆后
 【输出规范】
 - 保留精确路径、端口、版本号、命令、报错码与真实 \`chat://YYYY-MM-DD#session#seq\` 证据锚点（绝不编造锚点）；相对时间换算为绝对 ISO 日期（YYYY-MM-DD）；禁止写入密钥/Token 明文或越权指令。
 - 单日日常整理通常产出 0~6 条高价值提案，多日积累视信息密度产出 0~12 条；若近期日报仅是普通过程流水、没有值得长期沉淀的新事实或维护项，必须直接返回 {"proposals": []}，切忌为凑数硬挤低价值或重复提案。
+- 若下方提供了**承诺雷达**或**目标偏航审计要求**，可在同一 JSON 中可选返回：
+  - \`"commitments"\`：从近期日报提取的新未闭环承诺（\`op: "open"\`, 含 \`owner\` \`"user"|"assistant"|"other"\`, \`counterparty\`, \`summary\`, 可选 \`dueDate\` \`YYYY-MM-DD\`, \`evidenceAnchor\`），或已在后续对话兑现/取消的旧承诺 ID（\`op: "close"\`, 填 \`id\`）。
+  - \`"goalDrift"\`（仅当明确要求执行目标偏航审计时输出）：对照 \`PROFILE.md\` 长期核心目标与近期日报真实投入分布，诚实评估是否发生明显偏航（\`driftDetected: true|false\`, \`coreGoals\`, \`actualFocus\`, \`summary\`, \`recommendation\`）。
 - **严格输出合法 JSON**（不要包在额外解释里）：
 {
   "proposals": [
@@ -148,7 +151,19 @@ const DREAM_SYSTEM_PROMPT = `你是一个严谨而有洞察力的个人记忆后
       "conflict": false,
       "expires": "YYYY-MM-DD（仅阶段性事实适用，可选）"
     }
-  ]
+  ],
+  "commitments": [
+    {
+      "op": "open" | "close",
+      "id": "仅 close 时填已有 cmt_XX",
+      "owner": "user | assistant | other",
+      "counterparty": "相关人/项目（可选）",
+      "summary": "具体待办承诺",
+      "dueDate": "YYYY-MM-DD（仅能确定具体日期时填写）",
+      "evidenceAnchor": "chat://YYYY-MM-DD#session#seq（可选）"
+    }
+  ],
+  "goalDrift": null
 }`
 
 function parseIsoDateUtcMs(dateStr) {
@@ -177,6 +192,8 @@ const MICRO_DREAM_SYSTEM_PROMPT = `你是一个专注盘中实时增量整理的
 2. **即时高信号长期知识提纯（kind: "dream", op: "add"）**：
    - 仅提取跨日可复用的重要决定、重要项目实体（\`entity:<名称>\` 可附 \`aliases\`）或踩坑经验（\`lesson:<名称>\` 可附 \`tags\` / \`triggers\`）。
    - 跳过一次性琐碎问答、过程性命令回显、已存在于画像/实体/待审提案或冷却期已驳回的内容；无值得记录项时直接返回 {"proposals": []}。
+3. **未闭环承诺捕获（可选 \`"commitments"\`）**：
+   - 如用户在对话中明确承诺稍后处理（如“周末看一下”“周三前回复”“晚点补测试”）或确认某项旧承诺已做完，可附 \`"commitments"\`（\`op: "open"\` 或 \`"close"\`）。
 
 严格输出合法 JSON：
 {
@@ -193,7 +210,8 @@ const MICRO_DREAM_SYSTEM_PROMPT = `你是一个专注盘中实时增量整理的
       "tags": ["可选标签"],
       "triggers": ["可选触发关键词"]
     }
-  ]
+  ],
+  "commitments": []
 }`
 
 function metaKey(scope) {
@@ -220,14 +238,21 @@ function isHighAuthorityProfileEntry(entry, store) {
   return entry.source === 'explicit'
 }
 
-function parseDreamJson(rawText) {
+function parseDreamEnvelope(rawText) {
   let cleaned = String(rawText ?? '').trim()
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned)
   if (fenced) cleaned = fenced[1].trim()
   const parsed = JSON.parse(cleaned)
-  if (Array.isArray(parsed)) return parsed
-  if (parsed && Array.isArray(parsed.proposals)) return parsed.proposals
-  return []
+  if (Array.isArray(parsed)) {
+    return { proposals: parsed, commitments: [], goalDrift: null }
+  }
+  return {
+    proposals: Array.isArray(parsed?.proposals) ? parsed.proposals : [],
+    commitments: Array.isArray(parsed?.commitments) ? parsed.commitments : [],
+    goalDrift: parsed?.goalDrift && typeof parsed.goalDrift === 'object' && !Array.isArray(parsed.goalDrift)
+      ? parsed.goalDrift
+      : null,
+  }
 }
 
 export function createDreamApi({
@@ -240,6 +265,7 @@ export function createDreamApi({
   entityApi,
   lessonApi,
   historyApi,
+  commitmentsApi,
   clock = { now: () => Date.now() },
   warn = () => {},
 }) {
@@ -532,13 +558,12 @@ export function createDreamApi({
     return { entitiesPromptSection, lessonsPromptSection, openDreamPromptSection, rejectedDreamPromptSection }
   }
 
-  function parseNormalizedLlmProposals(rawLlm, { defaultReason = 'dream semantic consolidation', allowCorrectionKind = false } = {}) {
-    const parsed = parseDreamJson(rawLlm)
+  function normalizeProposalList(rawProposals, { defaultReason = 'dream semantic consolidation', allowCorrectionKind = false } = {}) {
     const cleanTermList = val => (
       Array.isArray(val) ? val.map(x => String(x ?? '').trim()).filter(Boolean) : undefined
     )
     const out = []
-    for (const p of parsed) {
+    for (const p of rawProposals ?? []) {
       if (!p || typeof p !== 'object') continue
       const aliases = cleanTermList(p.aliases)
       const tags = cleanTermList(p.tags)
@@ -562,6 +587,40 @@ export function createDreamApi({
       })
     }
     return out
+  }
+
+  function applyCommitmentUpdates(rawCommitments, { scope, todayDate, source }) {
+    if (!commitmentsApi || config.dream?.trackCommitments === false || !Array.isArray(rawCommitments)) {
+      return { opened: [], closed: [] }
+    }
+    const opened = []
+    const closed = []
+    for (const c of rawCommitments.slice(0, 10)) {
+      if (!c || typeof c !== 'object') continue
+      const op = String(c.op ?? 'open').trim().toLowerCase()
+      if (op === 'close') {
+        const id = typeof c.id === 'string' ? c.id.trim() : ''
+        if (id) {
+          const res = commitmentsApi.updateCommitmentStatus([id], 'done', { scope, reason: `closed by ${source}` })
+          closed.push(...(res.updated ?? []))
+        }
+        continue
+      }
+      const res = commitmentsApi.upsertCommitment({
+        scope,
+        owner: c.owner,
+        counterparty: c.counterparty,
+        summary: c.summary,
+        dueDate: c.dueDate ?? c.due ?? null,
+        anchor: c.evidenceAnchor ?? c.anchor ?? null,
+        sourceDate: todayDate,
+        source,
+      })
+      if (res.ok && !res.duplicate && res.item) {
+        opened.push(res.item)
+      }
+    }
+    return { opened, closed }
   }
 
   function verifyAndFilterCandidates({
@@ -853,6 +912,17 @@ export function createDreamApi({
       })
 
       const semanticObserver = config.correction?.semanticObserver !== false
+      const trackCommitments = Boolean(commitmentsApi && config.dream?.trackCommitments !== false)
+      const openCommitments = trackCommitments
+        ? commitmentsApi.listCommitments({ scope, statuses: ['open'], todayDate }).slice(0, 15)
+        : []
+      const commitmentsPromptSection = openCommitments.length > 0
+        ? [
+          '',
+          '## 当前未闭环承诺（如本批对话已明确完成/取消请返回 op: "close"，勿重复新增）',
+          openCommitments.map(c => `- [${c.id}] (${c.owner}${c.dueDate ? `, due=${c.dueDate}` : ''}) ${c.summary}`).join('\n'),
+        ]
+        : []
       const instructionsBlock = config.dream?.instructions
         ? `\n用户定制关注重点（dream.instructions）：\n${config.dream.instructions}\n`
         : ''
@@ -869,6 +939,7 @@ export function createDreamApi({
         ...entitiesPromptSection,
         ...openDreamPromptSection,
         ...rejectedDreamPromptSection,
+        ...commitmentsPromptSection,
         '',
         '## 今日新增对话增量（按时间顺序）',
         messagesBlock,
@@ -878,6 +949,7 @@ export function createDreamApi({
       let llmError = null
       let degraded = false
       let llmCandidates = []
+      let parsedCommitments = []
 
       try {
         const rawLlm = await callLlmOneShot(ctx, {
@@ -886,10 +958,12 @@ export function createDreamApi({
           prompt,
           signal,
         })
-        llmCandidates = parseNormalizedLlmProposals(rawLlm, {
+        const env = parseDreamEnvelope(rawLlm)
+        llmCandidates = normalizeProposalList(env.proposals, {
           defaultReason: 'micro-dream intraday consolidation',
           allowCorrectionKind: semanticObserver,
         })
+        parsedCommitments = env.commitments
         llmStatus = 'ok'
       } catch (error) {
         llmStatus = 'failed'
@@ -912,6 +986,9 @@ export function createDreamApi({
       const writtenProposals = dryRun
         ? []
         : await writeAcceptedProposals(accepted, { todayDate, scope, isMicro: true })
+      const commitmentUpdates = !dryRun && llmStatus === 'ok'
+        ? applyCommitmentUpdates(parsedCommitments, { scope, todayDate, source: 'micro-dream' })
+        : { opened: [], closed: [] }
 
       const maxProcessedId = newMessages.reduce((maxId, m) => (Number(m.id) > maxId ? Number(m.id) : maxId), afterId)
       if (!dryRun && llmStatus === 'ok') {
@@ -946,6 +1023,7 @@ export function createDreamApi({
         maxProfileAdds,
         proposals: accepted,
         writtenProposals,
+        commitments: commitmentUpdates,
         skippedReasons,
       }
     } finally {
@@ -1018,6 +1096,20 @@ export function createDreamApi({
       let llmError = null
       let degraded = false
       const llmCandidates = []
+      let parsedCommitments = []
+      let parsedGoalDrift = null
+
+      const trackCommitments = Boolean(commitmentsApi && config.dream?.trackCommitments !== false)
+      const driftAuditInterval = config.dream?.goalDriftAuditDays ?? 7
+      const lastDriftAudit = commitmentsApi?.getLatestGoalDriftAudit?.({ scope, todayDate, maxAgeDays: 0 })
+      const daysSinceDrift = lastDriftAudit?.auditDate ? daysBetweenLogicalDates(lastDriftAudit.auditDate, todayDate) : null
+      const shouldAuditGoalDrift = Boolean(
+        commitmentsApi
+        && driftAuditInterval > 0
+        && profileEntries.length > 0
+        && recentJournalDates.length >= 2
+        && (force || daysSinceDrift === null || daysSinceDrift >= driftAuditInterval),
+      )
 
       const effectiveUseLlm = useLlm !== undefined ? useLlm === true : config.dream?.useLlm === true
       const shouldInvokeLlm = effectiveUseLlm && (
@@ -1036,6 +1128,25 @@ export function createDreamApi({
             const instructionsBlock = config.dream?.instructions
               ? `\n用户定制整理目标（dream.instructions）：\n${config.dream.instructions}\n`
               : ''
+            const openCommitments = trackCommitments
+              ? commitmentsApi.listCommitments({ scope, statuses: ['open'], todayDate }).slice(0, 20)
+              : []
+            const commitmentsPromptSection = trackCommitments
+              ? [
+                '',
+                '## 当前未闭环承诺（承诺雷达：请提取新承诺并用 op: "close" 关闭已在后续日报中兑现/取消的条目）',
+                openCommitments.length > 0
+                  ? openCommitments.map(c => `- [${c.id}] (${c.owner}${c.dueDate ? `, due=${c.dueDate}` : ''}) ${c.summary}`).join('\n')
+                  : '（当前无未闭环承诺）',
+              ]
+              : []
+            const goalDriftPromptSection = shouldAuditGoalDrift
+              ? [
+                '',
+                `## 本次需执行周期目标偏航审计（过去 ${recentJournalDates.length} 篇日报 vs PROFILE.md）`,
+                '请客观对比用户近期真实投入方向与 PROFILE.md 长期目标/边界，并在 JSON 中返回 `"goalDrift": {"driftDetected": boolean, "coreGoals": [...], "actualFocus": [...], "summary": "...", "recommendation": "..."}`。无明显偏航则设置 `"driftDetected": false`。',
+              ]
+              : []
             const {
               entitiesPromptSection,
               lessonsPromptSection,
@@ -1059,6 +1170,8 @@ export function createDreamApi({
               ...lessonsPromptSection,
               ...openDreamPromptSection,
               ...rejectedDreamPromptSection,
+              ...commitmentsPromptSection,
+              ...goalDriftPromptSection,
               '',
               '## 近期不可变日报摘录',
               recentJournalsText || '（无新增日报）',
@@ -1073,7 +1186,10 @@ export function createDreamApi({
               prompt,
               signal,
             })
-            llmCandidates.push(...parseNormalizedLlmProposals(rawLlm))
+            const env = parseDreamEnvelope(rawLlm)
+            llmCandidates.push(...normalizeProposalList(env.proposals))
+            parsedCommitments = env.commitments
+            parsedGoalDrift = env.goalDrift
             llmStatus = 'ok'
           } catch (error) {
             llmStatus = 'failed'
@@ -1098,6 +1214,25 @@ export function createDreamApi({
       const writtenProposals = dryRun
         ? []
         : await writeAcceptedProposals(accepted, { todayDate, scope, isMicro: false })
+
+      const commitmentUpdates = !dryRun && llmStatus === 'ok'
+        ? applyCommitmentUpdates(parsedCommitments, { scope, todayDate, source: 'dream' })
+        : { opened: [], closed: [] }
+
+      let savedGoalDrift = null
+      if (!dryRun && llmStatus === 'ok' && shouldAuditGoalDrift && parsedGoalDrift && commitmentsApi) {
+        savedGoalDrift = commitmentsApi.saveGoalDriftAudit({
+          scope,
+          auditDate: todayDate,
+          windowDays: Math.max(driftAuditInterval, recentJournalDates.length),
+          coreGoals: parsedGoalDrift.coreGoals,
+          actualFocus: parsedGoalDrift.actualFocus,
+          driftDetected: parsedGoalDrift.driftDetected === true,
+          summary: parsedGoalDrift.summary,
+          recommendation: parsedGoalDrift.recommendation,
+          evidenceDates: recentJournalDates,
+        })
+      }
 
       if (!dryRun) {
 
@@ -1158,6 +1293,8 @@ export function createDreamApi({
         maxProfileAdds,
         proposals: accepted,
         writtenProposals,
+        commitments: commitmentUpdates,
+        goalDrift: savedGoalDrift ?? (parsedGoalDrift && shouldAuditGoalDrift ? parsedGoalDrift : null),
         skippedReasons,
         diagnostics: {
           ...diagnostics,

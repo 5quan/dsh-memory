@@ -47,7 +47,28 @@ export function extractJournalHighlights(markdown, { maxPerSection = 3 } = {}) {
   }
 }
 
-function formatBriefingMarkdown({ date, yesterday, pending, approved, maxPendingItems = 8 }) {
+function formatCommitmentLine(c) {
+  const badge = c.urgency === 'overdue'
+    ? '[已逾期]'
+    : c.urgency === 'due_soon'
+      ? `[临近截止 ${c.dueDate}]`
+      : c.urgency === 'stale'
+        ? '[沉睡待闭环]'
+        : (c.dueDate ? `[截止 ${c.dueDate}]` : '[未闭环]')
+  const target = c.counterparty ? `（${c.counterparty}）` : ''
+  return `- ${badge} \`${c.id}\`${target} ${c.summary}（${c.owner}, 记录于 ${c.sourceDate}${c.anchor ? ` [${c.anchor}]` : ''}）`
+}
+
+function formatBriefingMarkdown({
+  date,
+  yesterday,
+  pending,
+  approved,
+  maxPendingItems = 8,
+  commitments = [],
+  attentionCommitments = [],
+  goalDrift = null,
+}) {
   const lines = [`# ${date} 每日记忆晨报`]
 
   if (yesterday) {
@@ -90,6 +111,28 @@ function formatBriefingMarkdown({ date, yesterday, pending, approved, maxPending
     }
   }
 
+  if (attentionCommitments.length > 0 || commitments.length > 0) {
+    const shown = attentionCommitments.length > 0 ? attentionCommitments.slice(0, 6) : commitments.slice(0, 4)
+    lines.push('', `### 承诺雷达（未闭环 ${commitments.length} 项 · 需关注 ${attentionCommitments.length} 项）`)
+    for (const c of shown) {
+      lines.push(formatCommitmentLine(c))
+    }
+  }
+
+  if (goalDrift?.driftDetected) {
+    lines.push('', `### 目标偏航审计（${goalDrift.auditDate} · 近 ${goalDrift.windowDays} 天）`)
+    if (goalDrift.coreGoals?.length > 0) {
+      lines.push(`- **核心目标**：${goalDrift.coreGoals.join('；')}`)
+    }
+    if (goalDrift.actualFocus?.length > 0) {
+      lines.push(`- **近期实际重心**：${goalDrift.actualFocus.join('；')}`)
+    }
+    lines.push(`- **观察**：${goalDrift.summary}`)
+    if (goalDrift.recommendation) {
+      lines.push(`- **建议拍板**：${goalDrift.recommendation}`)
+    }
+  }
+
   return lines.join('\n')
 }
 
@@ -102,6 +145,7 @@ export function createBriefingApi({
   profileApi,
   entityApi,
   lessonApi,
+  commitmentsApi,
   contextApi,
   clock = { now: () => Date.now() },
 }) {
@@ -139,14 +183,34 @@ export function createBriefingApi({
       meta?.lastBriefedDate
       && (meta.lastBriefedDate === todayDate || dateDiffDays(meta.lastBriefedDate, todayDate) < cooldownDays),
     )
+    const openCommitments = commitmentsApi
+      ? commitmentsApi.listCommitments({ scope, statuses: ['open'], todayDate })
+      : []
+    const attentionCommitments = openCommitments.filter(
+      c => c.urgency === 'overdue' || c.urgency === 'due_soon' || c.urgency === 'stale',
+    )
+    const latestDrift = commitmentsApi
+      ? commitmentsApi.getLatestGoalDriftAudit({ scope, todayDate, maxAgeDays: 10 })
+      : null
+    const goalDrift = latestDrift?.driftDetected ? latestDrift : null
+
     const maxPendingItems = config.briefing?.maxItemsPerBriefing ?? 8
-    const hasContent = Boolean((yesterday && yesterday.highlights.hasContent) || pending.length > 0 || approved.length > 0)
+    const hasContent = Boolean(
+      (yesterday && yesterday.highlights.hasContent)
+      || pending.length > 0
+      || approved.length > 0
+      || attentionCommitments.length > 0
+      || goalDrift,
+    )
     const markdown = formatBriefingMarkdown({
       date: todayDate,
       yesterday,
       pending,
       approved,
       maxPendingItems,
+      commitments: openCommitments,
+      attentionCommitments,
+      goalDrift,
     })
 
     return {
@@ -161,6 +225,13 @@ export function createBriefingApi({
         totalPending: pending.length,
         totalApproved: approved.length,
       },
+      commitments: {
+        open: openCommitments,
+        attention: attentionCommitments,
+        totalOpen: openCommitments.length,
+        totalAttention: attentionCommitments.length,
+      },
+      goalDrift,
       markdown,
     }
   }

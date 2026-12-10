@@ -125,6 +125,7 @@
 - **盘中小时级微梦（Micro-Dream）与 LLM 语义纠偏（`dream.micro.*` / `correction.semanticObserver`）**：
   - 默认关闭（`dream.micro.enabled: false`），开启后按 `dream.micro.intervalHours`（默认 **1 小时**）与 `dream.micro.minNewMessages`（默认 **4 条**）增量读取当日 `archive.sqlite` 新消息（独立消息水位 `dream:micro:<scope>`，跨逻辑日自动清零）；
   - 与 `correction.semanticObserver`（默认 `true`）联动捕捉隐式中文纠偏（需验证 `user`/`card` 真实锚点，否则降级为 `dream` 提案），仅写缓冲区不失效当日冻结前缀；也可通过 `memory_dream_now(mode: 'micro')` 手动触发。
+- **承诺雷达与目标偏航审计（`src/commitments.js`）**：Dream 与微梦后台结构化提取“周末看一下/周三前回复/晚点补测试”等未闭环承诺（自动去重并校验凭据/注入守卫，随后续完成自动闭环）；每周（`dream.goalDriftAuditDays`）自动审计近期实际精力投入是否偏离 `PROFILE.md` 核心目标，均在 `briefing.js` 晨报中高亮提醒，支持 `memory_briefing(action: "commitments" | "add_commitment" | "close_commitment" | "dismiss_commitment")` 及 `memory_forget` 联动清理。
 - **`retired.jsonl` 备份与 `memory_rollback`**：所有非遗忘的 `PROFILE.md` `replace`/`retire` 均将旧条追加备份至 `retired.jsonl`，随时可用 `memory_rollback(entryId)` 追加恢复并失效快照。
 
 ### 3.5 冷启动、每日晨报、9 层主动遗忘与无痕
@@ -179,6 +180,8 @@
 | `briefing.maxItemsPerBriefing` | `8` | `.volatile()` | 单次晨报最多展示的待确认条目数量（防审批疲劳） |
 | `briefing.minPendingToPrompt` | `1` | `.volatile()` | 附带人工确认引导所需的最小待确认条目数 |
 | `briefing.cooldownDays` | `1` | `.volatile()` | 晨报推送最小间隔天数 |
+| `briefing.commitmentLookaheadDays` | `3` | `.volatile()` | 晨报提前预警临近截止承诺的天数阈值 |
+| `briefing.commitmentStaleDays` | `7` | `.volatile()` | 无截止日承诺多少天后标为沉睡待闭环提醒 |
 | `tools.profile` | `'compact'` | `.volatile()` | 工具暴露档位（`compact` 主会话隐藏低频运维工具 / `full` 暴露全量 15 工具） |
 | `retrieval.vector.enabled` | `false` | `.volatile()` | 可选本地 `Float32Array` BLOB 向量 + RRF 混合重排检索（默认关闭） |
 | `retrieval.vector.dimensions` / `rrfK` / `minScore` | `128` / `60` / `0.12` | `.volatile()` | 本地哈希嵌入维度、RRF 平滑常数与余弦相似度门槛 |
@@ -197,6 +200,8 @@
 | `dream.maxJournalsPerRun` | `7` | `.volatile()` | 单次 Dream 最多纳入的近期日报篇数（`1..30`） |
 | `dream.rejectCooldownDays` | `30` | `.volatile()` | 被驳回 Dream 提案的冷却天数 |
 | `dream.instructions` | `''` | `.volatile()` | 可选自然语言做梦整理关注目标 |
+| `dream.trackCommitments` | `true` | `.volatile()` | 做梦与微梦时是否自动提取并闭环未完成承诺 |
+| `dream.goalDriftAuditDays` | `7` | `.volatile()` | 周期性目标偏航审计间隔天数（`0` 关闭） |
 | `dream.micro.enabled` | **`false`** | `.volatile()` | 盘中小时级微梦开关（按当日消息水位增量整理并捕捉语义纠偏） |
 | `dream.micro.intervalHours` | `1` | `.volatile()` | 盘中微梦触发间隔小时数（`0.5..24`） |
 | `dream.micro.minNewMessages` | `4` | `.volatile()` | 触发盘中微梦所需当日新增消息数（且至少 1 条用户/卡片消息） |
@@ -222,8 +227,9 @@
 
 - **服务名**：`SERVICE_NAME = 'dshMemory'`（`contractVersion: 1`，零 `ds-bot` 依赖）。
 - **标准事件**：`DAY_ROLLED_OVER_EVENT = 'dsh-memory/day-rolled-over'`，载荷 `{ date, scope, journalPath, summary: { title, highlights, pendingBufferCount, text } }`。
-- **公开方法（16 个）**：
+- **公开方法（20 个）**：
   - 时间、晨报与配置快照：`getCurrentLogicalDate`、`getMorningBriefing`、`markBriefingDelivered`、`confirmBufferItems`、`getSettingsSnapshot`
+  - 承诺雷达与偏航审计：`listCommitments`、`upsertCommitment`、`updateCommitmentStatus`、`getGoalDriftAudit`
   - 实体与避坑检索（供 Worker 拉齐上下文）：`matchEntities`、`getEntity`、`listEntities`、`matchLessons(text, { tags, maxTokens })`、`getLesson`、`listLessons`
   - 安全候选入缓冲（防冒用 + 凭据守卫）：`submitBufferCandidate`（支持 `profile` / `note` / `entity:<名>` / `lesson:<名>` 及 `tags` / `triggers`）
   - 冷启动控制：`getOnboardingState`、`submitOnboarding`、`skipOnboarding`、`resetOnboarding`

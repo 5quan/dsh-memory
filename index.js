@@ -7,6 +7,7 @@ import * as journalApi from './src/journal.js'
 import * as entityApi from './src/entities.js'
 import * as lessonApi from './src/lessons.js'
 import { createBufferApi } from './src/buffer.js'
+import { createCommitmentsApi } from './src/commitments.js'
 import { createHistoryApi } from './src/history.js'
 import { createDigestApi } from './src/digest.js'
 import { createOnboardingApi } from './src/onboarding.js'
@@ -35,6 +36,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
   ctx.effect(() => () => store.close(), 'dsh-memory: close archive.sqlite')
 
   const bufferApi = createBufferApi({ home: config.home, config, profileApi, lessonApi, clock })
+  const commitmentsApi = createCommitmentsApi({ config, store, clock })
   const vectorApi = createVectorApi({
     config,
     store,
@@ -62,6 +64,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     entityApi,
     lessonApi,
     historyApi,
+    commitmentsApi,
     clock,
     warn,
   })
@@ -106,6 +109,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     profileApi,
     entityApi,
     lessonApi,
+    commitmentsApi,
     contextApi: snapshotFacade,
     clock,
   })
@@ -160,6 +164,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     lessonApi,
     onboardingApi,
     briefingApi,
+    commitmentsApi,
     profileApi,
     dreamApi,
     vectorApi,
@@ -173,6 +178,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     lessonApi,
     briefingApi,
     onboardingApi,
+    commitmentsApi,
     vectorApi,
     clock,
   })
@@ -209,6 +215,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     lessonApi,
     historyApi,
     bufferApi,
+    commitmentsApi,
     digestApi,
     dreamApi,
     onboardingApi,
