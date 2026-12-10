@@ -17,12 +17,17 @@ import { createToolsApi } from '../src/tools.js'
 
 function mockCtx(llmStream) {
   const registered = new Map()
+  const preStepHandlers = []
   return {
     registered,
+    preStepHandlers,
     llm: llmStream ? { stream: llmStream } : undefined,
     effect(fn) { return fn() },
     systemPrompt: { section() { return () => {} } },
-    on() { return () => {} },
+    on(eventName, fn) {
+      if (eventName === 'agent/pre-step') preStepHandlers.push(fn)
+      return () => {}
+    },
     tools: {
       register(def, opts) {
         registered.set(def.name, { def, opts })
@@ -271,4 +276,95 @@ test('balanced frozen prefix defaults trim overall tokens while preserving high-
   assert.match(section, /2026-12-09（昨天）/)
   assert.match(section, /关键教训：严禁跳过原子写盘先改 done 状态/)
   assert.match(section, /重要决定：先跑通 P0 自愈闭环/)
+})
+
+test('tail-appended un-digested transcript bridges Turn-1 cross-session gap once without mutating frozen Prefix Cache', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pending-tail-'))
+  const nowMs = Date.parse('2026-12-10T09:30:00+08:00')
+  const clock = { now: () => nowMs }
+  const config = normalizeConfig({ home: dir, timeZone: 'Asia/Shanghai' })
+  const store = createMemoryStore(join(dir, 'archive.sqlite'))
+  const bufferApi = createBufferApi({ home: dir, config, profileApi, lessonApi, clock })
+  const ctx = mockCtx()
+  const contextApi = createContextApi({ ctx, config, store, profileApi, journalApi, bufferApi, entityApi, lessonApi, clock })
+  contextApi.install()
+
+  t.after(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  // Un-digested conversation from yesterday in session s1
+  store.insertMessage({
+    sessionId: 's1',
+    logicalDate: '2026-12-09',
+    seq: 1,
+    role: 'user',
+    text: '昨天定下方案 A，今天早上直接接着改。',
+    timestamp: Date.parse('2026-12-09T20:00:00+08:00'),
+    anchor: 'chat://2026-12-09#s1#1',
+  })
+  store.insertMessage({
+    sessionId: 's1',
+    logicalDate: '2026-12-09',
+    seq: 2,
+    role: 'assistant',
+    text: '好的，已记下明天直接实施。',
+    timestamp: Date.parse('2026-12-09T20:01:00+08:00'),
+    anchor: 'chat://2026-12-09#s1#2',
+  })
+
+  const preStep = ctx.preStepHandlers[0]
+  const s2FrozenBefore = contextApi.sectionFor('s2')
+
+  // 1) Same uncompacted session s1 -> skips redundant injection of its own yesterday turns
+  const s1Agent = { id: 's1', session: { surface: { replaceGeneration: 0 } } }
+  const s1Res = await preStep({ agent: s1Agent, step: 1 }, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '早，继续' }], source: { kind: 'user' } }],
+  }))
+  assert.equal(s1Res.messages.length, 1)
+
+  // 2) Chat scene on new session s-chat -> suppresses work transcript tail
+  store.setSessionScene('s-chat', 'chat', nowMs)
+  const chatRes = await preStep({ agent: { id: 's-chat', session: { surface: { replaceGeneration: 0 } } }, step: 1 }, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '聊会儿闲天' }], source: { kind: 'user' } }],
+  }))
+  assert.equal(chatRes.messages.length, 1)
+
+  // 3) New session s2 Turn 1 -> injects tail message once before user message without touching frozen Prefix Cache
+  const s2Agent = { id: 's2', session: { surface: { replaceGeneration: 0 } } }
+  const s2Step1 = await preStep({ agent: s2Agent, step: 1 }, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '接着昨天方案 A 改' }], source: { kind: 'user' } }],
+  }))
+  assert.equal(s2Step1.messages.length, 2)
+  assert.equal(s2Step1.messages[0].source.kind, 'dsh-memory/delta')
+  assert.match(s2Step1.messages[0].content[0].text, /尚未日结的近期原始对话暂存（2026-12-09）/)
+  assert.match(s2Step1.messages[0].content[0].text, /chat:\/\/2026-12-09#s1#1/)
+  assert.equal(contextApi.sectionFor('s2'), s2FrozenBefore)
+
+  // Turn 2 on s2 -> deduplicated
+  const s2Step2 = await preStep({ agent: s2Agent, step: 1 }, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }],
+  }))
+  assert.equal(s2Step2.messages.length, 1)
+
+  // Compaction (replaceGeneration = 1) while still un-digested -> re-injects tail once
+  s2Agent.session.surface.replaceGeneration = 1
+  const s2Compacted = await preStep({ agent: s2Agent, step: 1 }, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '压缩后继续' }], source: { kind: 'user' } }],
+  }))
+  assert.equal(s2Compacted.messages.length, 2)
+
+  // Once 2026-12-09 journal exists on disk, a brand-new session s3 does NOT get raw transcript fallback
+  await journalApi.writeJournalAtomic(dir, '2026-12-09', '# 2026-12-09 日报\n## 发生了什么\n- 已生成正式日报\n')
+  const s3Res = await preStep({ agent: { id: 's3', session: { surface: { replaceGeneration: 0 } } }, step: 1 }, async () => ({
+    kind: 'enter',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }],
+  }))
+  assert.equal(s3Res.messages.length, 1)
 })
