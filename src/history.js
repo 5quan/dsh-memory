@@ -25,7 +25,8 @@ const MONTH_HISTORY_SYSTEM_PROMPT = `你是一个严谨的历史记忆索引生�
 ## 核心事件索引
 - [YYYY-MM-DD] [chat://...] ...
 3. 每条重要记录必须附带对应的日期 [YYYY-MM-DD] 以及日报中的真实锚点 [chat://...]，严禁改写或编造锚点。
-4. L1 总长度控制在 4000 字符以内，精炼准确，便于后续按日期下钻阅读完整日报。`
+4. L1 总长度控制在 4000 字符以内，精炼准确，便于后续按日期下钻阅读完整日报。
+5. **严禁沿用已过期状态结论**：若下方提供了“当前磁盘现状核验”，禁止在摘要中写“某日日报缺失”或“实体/教训卡为 0”等已被实际盘面推翻的旧陈述。`
 
 const MONTH_CHUNK_MAP_PROMPT = `请从这一批同月的每日日报中提取适合做月度 L1 索引的关键决策、用户纠正与重要事件，每条必须保留对应的 [YYYY-MM-DD] 日期和原始 [chat://...] 锚点，绝不编造。`
 
@@ -173,7 +174,10 @@ export async function rebuildGlobalAbstract(home, { maxTokens = 1000 } = {}) {
   return { updated: true, months: included, text: finalText }
 }
 
-export function createHistoryApi({ ctx, config, store, journalApi, warn = () => {} }) {
+const HISTORY_MONTH_META_PREFIX = 'historyMonthMeta:'
+const STALE_ZERO_CARD_RE = /实体(?:[\/、与和]?教训)?(?:卡)?(?:均)?为\s*0|教训(?:卡)?(?:均)?为\s*0|实体卡\s*0/
+
+export function createHistoryApi({ ctx, config, store, journalApi, entityApi, lessonApi, warn = () => {} }) {
   function chunkJournals(entries, maxChunkTokens) {
     const chunks = []
     let current = []
@@ -217,6 +221,15 @@ export function createHistoryApi({ ctx, config, store, journalApi, warn = () => 
       .map(date => ({ date, raw: journalApi.readJournal(config.home, date).trim() }))
       .filter(item => item.raw !== '')
 
+    const entities = entityApi?.listEntities?.(config.home) ?? []
+    const lessons = lessonApi?.listLessons?.(config.home) ?? []
+    const diskRealityHeader = [
+      '## 当前磁盘现状核验（以本节为准，勿沿用已过期“缺失/为 0”旧说法）',
+      `- ${month} 盘上已有日报日期（${dates.length} 篇）：${dates.join(', ')}`,
+      `- 当前实体卡：${entities.length} 张${entities.length > 0 ? `（${entities.slice(0, 15).map(e => e.name).join('、')}）` : ''}`,
+      `- 当前教训卡：${lessons.length} 张${lessons.length > 0 ? `（${lessons.slice(0, 15).map(l => l.name).join('、')}）` : ''}`,
+    ].join('\n')
+
     const chunks = chunkJournals(journals, config.digest.maxChunkTokens)
     let rawOutput = ''
 
@@ -225,7 +238,7 @@ export function createHistoryApi({ ctx, config, store, journalApi, warn = () => 
       rawOutput = await callLlmOneShot(ctx, {
         ...selection,
         system: MONTH_HISTORY_SYSTEM_PROMPT,
-        prompt: `目标月份：${month}（共 ${journals.length} 份日报）\n\n${body}`,
+        prompt: `${diskRealityHeader}\n\n目标月份：${month}（共 ${journals.length} 份日报）\n\n${body}`,
         signal,
       })
     } else {
@@ -242,7 +255,7 @@ export function createHistoryApi({ ctx, config, store, journalApi, warn = () => 
       rawOutput = await callLlmOneShot(ctx, {
         ...selection,
         system: MONTH_HISTORY_SYSTEM_PROMPT,
-        prompt: `目标月份：${month}。以下是同一月分块提取的要点（已保留原始日期与锚点），请合成为该月 L0 与 L1：\n\n${partials.join('\n\n')}`,
+        prompt: `${diskRealityHeader}\n\n目标月份：${month}。以下是同一月分块提取的要点（已保留原始日期与锚点），请合成为该月 L0 与 L1：\n\n${partials.join('\n\n')}`,
         signal,
       })
     }
@@ -261,6 +274,17 @@ export function createHistoryApi({ ctx, config, store, journalApi, warn = () => 
     await atomicWriteFile(monthAbstractPath(config.home, month), finalAbstract)
     await atomicWriteFile(monthOverviewPath(config.home, month), finalOverview)
     await rebuildGlobalAbstract(config.home, { maxTokens: config.sections.historyOverview.maxTokens })
+    const nowMs = Date.now()
+    store.setMeta?.(
+      `${HISTORY_MONTH_META_PREFIX}${month}`,
+      {
+        journalDates: dates,
+        entityCount: entities.length,
+        lessonCount: lessons.length,
+        rebuiltAt: nowMs,
+      },
+      nowMs,
+    )
 
     return {
       ok: true,
@@ -361,8 +385,62 @@ export function createHistoryApi({ ctx, config, store, journalApi, warn = () => 
     return { updatedMonths }
   }
 
+  function findStaleHistoryMonths() {
+    const byMonth = new Map()
+    for (const date of journalApi.listJournalDates(config.home)) {
+      const month = date.slice(0, 7)
+      const list = byMonth.get(month) ?? []
+      list.push(date)
+      byMonth.set(month, list)
+    }
+
+    const builtMap = new Map(listHistoryMonths(config.home).map(m => [m.month, m]))
+    const entityCount = entityApi?.listEntities?.(config.home)?.length ?? 0
+    const lessonCount = lessonApi?.listLessons?.(config.home)?.length ?? 0
+    const stale = new Set()
+
+    for (const [month, dates] of byMonth) {
+      const built = builtMap.get(month)
+      if (!built || built.abstract === '') {
+        stale.add(month)
+        continue
+      }
+      const meta = store.getMeta?.(`${HISTORY_MONTH_META_PREFIX}${month}`)
+      if (meta && Array.isArray(meta.journalDates)) {
+        if (meta.journalDates.join(',') !== dates.join(',')) {
+          stale.add(month)
+          continue
+        }
+      }
+      if ((entityCount > 0 || lessonCount > 0) && STALE_ZERO_CARD_RE.test(built.abstract)) {
+        stale.add(month)
+      }
+    }
+
+    for (const month of builtMap.keys()) {
+      if (!byMonth.has(month)) stale.add(month)
+    }
+
+    return [...stale].sort()
+  }
+
+  async function rebuildStaleMonths({ signal } = {}) {
+    const staleMonths = findStaleHistoryMonths()
+    if (staleMonths.length === 0) return { months: [], rebuilt: [] }
+    if (!resolveModelSelection(ctx, config, 'digest')) {
+      return { months: staleMonths, rebuilt: [], skipped: 'NO_MODEL' }
+    }
+    const rebuilt = []
+    for (const month of staleMonths) {
+      rebuilt.push(await rebuildMonthHistory(month, { signal }))
+    }
+    return { months: staleMonths, rebuilt }
+  }
+
   return {
     listHistoryMonths: () => listHistoryMonths(config.home),
+    findStaleHistoryMonths,
+    rebuildStaleMonths,
     readHistory,
     rebuildMonthHistory,
     rebuildAllHistory,

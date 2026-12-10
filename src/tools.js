@@ -882,6 +882,12 @@ export function createToolsApi({
         if (!res.ok) {
           return `Failed to upsert entity "${name}": ${res.reason}${res.message ? ` (${res.message})` : ''}.`
         }
+        if ((args.op ?? 'add') === 'add' && !res.duplicate && historyApi?.findStaleHistoryMonths?.()?.length > 0 && config.sections?.historyOverview?.enabled !== false) {
+          try {
+            const rebuiltRes = await historyApi.rebuildStaleMonths({ signal: exec.signal })
+            if (rebuiltRes?.rebuilt?.length > 0) contextApi?.invalidateSnapshots?.()
+          } catch {}
+        }
         return `Updated entity "${res.entity.name}" (${res.slug}, status=${res.entity.status ?? 'active'})${res.factId ? `, fact=${res.factId}` : ''}.`
       },
     }),
@@ -963,6 +969,12 @@ export function createToolsApi({
         }
         if (res.duplicate) {
           return `Skipped duplicate lesson entry in "${res.lesson.name}" (${res.slug}), existing=${res.entryId}.`
+        }
+        if ((args.op ?? 'add') === 'add' && historyApi?.findStaleHistoryMonths?.()?.length > 0 && config.sections?.historyOverview?.enabled !== false) {
+          try {
+            const rebuiltRes = await historyApi.rebuildStaleMonths({ signal: exec.signal })
+            if (rebuiltRes?.rebuilt?.length > 0) contextApi?.invalidateSnapshots?.()
+          } catch {}
         }
         return `Updated lesson "${res.lesson.name}" (${res.slug})${res.entryId ? `, entry=${res.entryId}` : ''}.`
       },

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { condenseJournalForDream } from './dream.js'
 import { dateDiffDays, estimateTokens, extractTextBlocks, logicalDateOf, safeId } from './util.js'
 
 const SNAPSHOTS_DIR = 'snapshots'
@@ -269,7 +270,10 @@ export function createContextApi({
         if (yRaw !== '') {
           const diff = dateDiffDays(yesterdayDate, todayDate)
           const label = diff === 1 ? '昨天' : `最近日报 · ${diff} 天前`
-          const clipped = clipToTokens(yRaw, config.sections.yesterday.maxTokens)
+          const prioritized = estimateTokens(yRaw) > config.sections.yesterday.maxTokens
+            ? condenseJournalForDream(yRaw, Math.max(800, config.sections.yesterday.maxTokens * 2))
+            : yRaw
+          const clipped = clipToTokens(prioritized, config.sections.yesterday.maxTokens)
           blocks.push(`## ${yesterdayDate}（${label}）\n${clipped}`)
         }
       }

@@ -85,6 +85,7 @@ export const Config = z.object({
     instructions: z.string().default('').volatile().description('可选自然语言做梦整理目标（告知关注重点）'),
     trackCommitments: z.boolean().default(true).volatile().description('做梦与微梦时是否自动提取并闭环未完成承诺（承诺雷达）'),
     goalDriftAuditDays: z.number().step(1).min(0).max(30).default(7).volatile().description('周期性目标偏航审计间隔天数（0 表示关闭；默认 7 天对比一次近期精力与核心目标）'),
+    autoCommitCards: z.boolean().default(true).volatile().description('Dream 新增（op="add"）且携带真实验证锚点的实体卡/教训卡是否直接自动落盘（修改/删除存量与核心画像仍需审批）'),
     micro: z.object({
       enabled: z.boolean().default(false).volatile().description('是否启用盘中小时级微梦（按当日消息水位增量整理并捕捉隐性语义纠偏，默认关闭按需开启）'),
       intervalHours: z.number().step(0.5).min(0.5).max(24).default(1).volatile().description('盘中微梦触发间隔小时数（默认 1=每小时）'),
@@ -103,16 +104,16 @@ export const Config = z.object({
     }).description('核心画像段落'),
     yesterday: z.object({
       enabled: z.boolean().default(true).volatile().description('是否在冻结前缀注入昨日完整日报'),
-      maxTokens: z.number().step(100).min(100).default(1500).volatile().description('昨日日报 Token 预算上限'),
+      maxTokens: z.number().step(100).min(100).default(1000).volatile().description('昨日日报 Token 预算上限'),
     }).description('昨日日报段落'),
     recentDays: z.object({
       enabled: z.boolean().default(true).volatile().description('是否在冻结前缀注入近 N 天日报精华'),
-      days: z.number().step(1).min(1).default(7).volatile().description('近 N 天日报窗口天数'),
-      maxTokens: z.number().step(100).min(100).default(2000).volatile().description('近 N 天精华 Token 预算上限'),
+      days: z.number().step(1).min(1).default(5).volatile().description('近 N 天日报窗口天数'),
+      maxTokens: z.number().step(100).min(100).default(1200).volatile().description('近 N 天精华 Token 预算上限'),
     }).description('近期日报精华段落'),
     historyOverview: z.object({
       enabled: z.boolean().default(true).volatile().description('是否在冻结前缀注入跨月历史 L0 总览地图'),
-      maxTokens: z.number().step(100).min(100).default(1000).volatile().description('历史总览 Token 预算上限'),
+      maxTokens: z.number().step(100).min(100).default(600).volatile().description('历史总览 Token 预算上限'),
     }).description('跨月历史总览（M2）'),
     entities: z.object({
       enabled: z.boolean().default(true).volatile().description('是否启用实体档案卡别名动态增量注入'),
@@ -274,9 +275,9 @@ export function normalizeConfig(raw = {}) {
     },
     sections: {
       profile: buildLiveSection(rawSections.profile, { enabled: true, maxTokens: 2000 }),
-      yesterday: buildLiveSection(rawSections.yesterday, { enabled: true, maxTokens: 1500 }),
-      recentDays: buildLiveSection(rawSections.recentDays, { enabled: true, days: 7, maxTokens: 2000 }),
-      historyOverview: buildLiveSection(rawSections.historyOverview, { enabled: true, maxTokens: 1000 }),
+      yesterday: buildLiveSection(rawSections.yesterday, { enabled: true, maxTokens: 1000 }),
+      recentDays: buildLiveSection(rawSections.recentDays, { enabled: true, days: 5, maxTokens: 1200 }),
+      historyOverview: buildLiveSection(rawSections.historyOverview, { enabled: true, maxTokens: 600 }),
       entities: buildLiveSection(rawSections.entities, { enabled: true, maxTokens: 1500 }),
       lessons: buildLiveSection(rawSections.lessons, { enabled: true, maxTokens: 1500 }),
     },
@@ -356,6 +357,7 @@ export function normalizeConfig(raw = {}) {
   defineLiveField(config.dream, 'instructions', rawDream.instructions, v => trimmedString(v, ''))
   defineLiveField(config.dream, 'trackCommitments', rawDream.trackCommitments, v => boolOr(v, true))
   defineLiveField(config.dream, 'goalDriftAuditDays', rawDream.goalDriftAuditDays, v => Math.min(nonNegativeInt(v, 7), 30))
+  defineLiveField(config.dream, 'autoCommitCards', rawDream.autoCommitCards, v => boolOr(v, true))
   config.dream.micro = {}
   defineLiveField(config.dream.micro, 'enabled', rawDreamMicro.enabled, v => boolOr(v, false))
   defineLiveField(config.dream.micro, 'intervalHours', rawDreamMicro.intervalHours, v => {
@@ -442,6 +444,7 @@ export function snapshotLiveConfig(config) {
       instructions: config.dream.instructions,
       trackCommitments: config.dream.trackCommitments,
       goalDriftAuditDays: config.dream.goalDriftAuditDays,
+      autoCommitCards: config.dream.autoCommitCards,
       micro: {
         enabled: config.dream.micro.enabled,
         intervalHours: config.dream.micro.intervalHours,

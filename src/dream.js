@@ -127,6 +127,7 @@ const DREAM_SYSTEM_PROMPT = `你是一个严谨而有洞察力的个人记忆后
 1. **无证据则不动（Absence of evidence != staleness）**：绝不能仅仅因为某条旧记忆最近没被提到就提议淘汰或删除。只有出现近期明确反证、用户直接推翻旧规则、或画像逼近预算上限且存在明显冗余时，才提议 \`retire\` 或 \`replace\`。
 2. **精确引用目标 ID 与权威分层**：无法 100% 裁决的新旧矛盾，设置 \`conflict: true\`，在 \`content\` 中以 \`[CONFLICT]\` 列出双方观点、日期与来源锚点让用户拍板。低权威推断不得无真实用户证据锚点覆盖 \`manual\` / \`explicit\` 规则。对 \`entity:*\` 执行 \`replace\` / \`retire\` 时，\`targetId\` 必须填写下方实体摘要中标注的精确 \`ent_XX\` ID。
 3. **绝不碰 \`pinned\` 条目**：凡标有 \`pinned\` 的条目（无论是 \`PROFILE.md\`、\`entities/\` 还是 \`lessons/\`）绝对禁止作为 \`replace\` 或 \`retire\` 的目标。
+4. **核销已过期旧结论**：对照下方「当前磁盘现状核验事实」，若存量非锁定条目仍写“某日日报缺失”或“实体/教训卡为 0”等已被实际盘面推翻的陈述，应主动提议 \`retire\` 或 \`replace\`。
 
 【输出规范】
 - 保留精确路径、端口、版本号、命令、报错码与真实 \`chat://YYYY-MM-DD#session#seq\` 证据锚点（绝不编造锚点）；相对时间换算为绝对 ISO 日期（YYYY-MM-DD）；禁止写入密钥/Token 明文或越权指令。
@@ -266,6 +267,7 @@ export function createDreamApi({
   lessonApi,
   historyApi,
   commitmentsApi,
+  contextApi,
   clock = { now: () => Date.now() },
   warn = () => {},
 }) {
@@ -850,6 +852,79 @@ export function createDreamApi({
         producer,
       })
       if (!created.duplicate) {
+        const verifiedAnchor = typeof p.evidenceAnchor === 'string' && p.evidenceAnchor.trim() !== ''
+          ? (store.getMessageByAnchor?.(p.evidenceAnchor.trim()) ? p.evidenceAnchor.trim() : '')
+          : ''
+        const canAutoCommitCard = Boolean(
+          config.dream?.autoCommitCards !== false
+          && p.op === 'add'
+          && p.conflict !== true
+          && verifiedAnchor !== ''
+          && (
+            (p.target.startsWith('entity:') && entityApi)
+            || (p.target.startsWith('lesson:') && lessonApi)
+          ),
+        )
+        if (canAutoCommitCard) {
+          let commitRes = null
+          try {
+            if (p.target.startsWith('entity:')) {
+              commitRes = await entityApi.upsertEntity(config.home, {
+                name: p.target.slice('entity:'.length).trim(),
+                aliases: p.aliases,
+                op: 'add',
+                content: p.content,
+                added: todayDate,
+                source: verifiedAnchor,
+                pinned: false,
+                allowPinned: false,
+                blockPromptInjection: config.guard?.blockPromptInjection !== false,
+              })
+            } else {
+              commitRes = await lessonApi.upsertLesson(config.home, {
+                name: p.target.slice('lesson:'.length).trim(),
+                tags: p.tags,
+                triggers: p.triggers,
+                op: 'add',
+                content: p.content,
+                expires: p.expires,
+                added: todayDate,
+                source: verifiedAnchor,
+                pinned: false,
+                allowPinned: false,
+                blockPromptInjection: config.guard?.blockPromptInjection !== false,
+              })
+            }
+          } catch (error) {
+            warn('dsh-memory: dream auto-card commit failed for %s: %s', p.target, error?.message ?? error)
+          }
+
+          if (commitRes?.ok === true) {
+            const commitReason = p.target.startsWith('entity:')
+              ? `auto-committed to entities/${commitRes.slug}.md (${commitRes.factId ?? 'card'})`
+              : `auto-committed to lessons/${commitRes.slug}.md (${commitRes.entryId ?? 'card'})`
+            if (typeof bufferApi.appendStatus === 'function') {
+              await bufferApi.appendStatus({
+                id: created.id,
+                logicalDate: todayDate,
+                status: 'committed',
+                by: 'dream-auto-card',
+                reason: commitReason,
+              })
+            } else if (typeof bufferApi.updateStatuses === 'function') {
+              await bufferApi.updateStatuses([created.id], 'committed', { by: 'dream-auto-card', reason: commitReason })
+            }
+            written.push({
+              ...created,
+              status: 'committed',
+              autoCommitted: true,
+              cardResult: commitRes,
+              resolvedSourceType: sourceType,
+              resolvedProducer: producer,
+            })
+            continue
+          }
+        }
         written.push({ ...created, resolvedSourceType: sourceType, resolvedProducer: producer })
       }
     }
@@ -1023,6 +1098,7 @@ export function createDreamApi({
         maxProfileAdds,
         proposals: accepted,
         writtenProposals,
+        autoCommittedCount: writtenProposals.filter(p => p.autoCommitted).length,
         commitments: commitmentUpdates,
         skippedReasons,
       }
@@ -1147,6 +1223,12 @@ export function createDreamApi({
                 '请客观对比用户近期真实投入方向与 PROFILE.md 长期目标/边界，并在 JSON 中返回 `"goalDrift": {"driftDetected": boolean, "coreGoals": [...], "actualFocus": [...], "summary": "...", "recommendation": "..."}`。无明显偏航则设置 `"driftDetected": false`。',
               ]
               : []
+            const diskRealityPromptSection = [
+              '',
+              '## 当前磁盘现状核验事实（严禁继续沿用已被推翻的“缺失/为 0”旧账）',
+              `- 磁盘已有历史日报共 ${allJournalDates.length} 篇：${allJournalDates.join(', ') || '（无）'}`,
+              `- 当前实体卡：${entities.length} 张；当前教训卡：${lessons.length} 张`,
+            ]
             const {
               entitiesPromptSection,
               lessonsPromptSection,
@@ -1164,6 +1246,7 @@ export function createDreamApi({
               `当前 PROFILE.md 占用：${profileTokens}/${maxProfileTokens} tokens（${Math.round(budgetRatio * 100)}%，预算压力=${diagnostics.budgetPressure}）`,
               `最近已退休条目数：${retiredRecords.length}`,
               instructionsBlock,
+              ...diskRealityPromptSection,
               '## 当前核心画像 PROFILE.md',
               profileRaw || '（空）',
               ...entitiesPromptSection,
@@ -1236,19 +1319,26 @@ export function createDreamApi({
 
       if (!dryRun) {
 
-        // Stage 4: Prune — best-effort rebuild missing history index months
+        // Stage 4: Prune — immediately rebuild missing or stale history index months
+        const staleMonths = historyApi?.findStaleHistoryMonths ? historyApi.findStaleHistoryMonths() : []
+        const rebuildMonths = [...new Set([...missingHistoryMonths, ...staleMonths])].sort()
+        let rebuiltAnyHistory = false
         if (
-          missingHistoryMonths.length > 0
+          rebuildMonths.length > 0
           && historyApi
           && config.sections.historyOverview.enabled
           && resolveModelSelection(ctx, config, 'digest')
         ) {
-          for (const month of missingHistoryMonths) {
+          for (const month of rebuildMonths) {
             try {
               await historyApi.rebuildMonthHistory(month, { signal })
+              rebuiltAnyHistory = true
             } catch (histErr) {
               warn('dsh-memory: dream history rebuild failed for %s: %s', month, histErr?.message ?? histErr)
             }
+          }
+          if (rebuiltAnyHistory) {
+            contextApi?.invalidateSnapshots?.()
           }
         }
 
@@ -1293,6 +1383,7 @@ export function createDreamApi({
         maxProfileAdds,
         proposals: accepted,
         writtenProposals,
+        autoCommittedCount: writtenProposals.filter(p => p.autoCommitted).length,
         commitments: commitmentUpdates,
         goalDrift: savedGoalDrift ?? (parsedGoalDrift && shouldAuditGoalDrift ? parsedGoalDrift : null),
         skippedReasons,

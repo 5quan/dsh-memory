@@ -47,11 +47,20 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     embedder: deps.embedder,
     clock,
   })
+  // contextApi and dreamApi/onboardingApi/briefingApi cross-reference snapshot helpers
+  let contextApi
+  const snapshotFacade = {
+    hasSnapshot: (sessionId, logicalDate) => contextApi?.hasSnapshot?.(sessionId, logicalDate) ?? false,
+    invalidateSnapshots: opts => contextApi?.invalidateSnapshots?.(opts),
+  }
+
   const historyApi = createHistoryApi({
     ctx,
     config,
     store,
     journalApi,
+    entityApi,
+    lessonApi,
     warn,
   })
   const dreamApi = createDreamApi({
@@ -65,6 +74,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     lessonApi,
     historyApi,
     commitmentsApi,
+    contextApi: snapshotFacade,
     clock,
     warn,
   })
@@ -81,13 +91,6 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     clock,
     warn,
   })
-
-  // contextApi and onboardingApi/briefingApi cross-reference snapshot helpers
-  let contextApi
-  const snapshotFacade = {
-    hasSnapshot: (sessionId, logicalDate) => contextApi?.hasSnapshot?.(sessionId, logicalDate) ?? false,
-    invalidateSnapshots: opts => contextApi?.invalidateSnapshots?.(opts),
-  }
 
   const onboardingApi = createOnboardingApi({
     ctx,
