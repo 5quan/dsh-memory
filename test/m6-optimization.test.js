@@ -381,10 +381,15 @@ test('SQLite v3->v4 migration, local Float32Array vector BLOB + RRF hybrid searc
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
   })
 
-  // 1. Verify v3 -> v4 schema migration
-  assert.equal(rt.store.db.prepare('PRAGMA user_version').get().user_version, 4)
+  // 1. Verify v3 -> v5 schema migration & rollover_state lease/backoff columns
+  assert.equal(rt.store.db.prepare('PRAGMA user_version').get().user_version, 5)
   const cols = rt.store.db.prepare("PRAGMA table_info('session_state')").all().map(c => c.name)
   assert.equal(cols.includes('scene_mode'), true)
+  const rolloverCols = rt.store.db.prepare("PRAGMA table_info('rollover_state')").all().map(c => c.name)
+  assert.equal(rolloverCols.includes('updated_at'), true)
+  assert.equal(rolloverCols.includes('lease_expires_at'), true)
+  assert.equal(rolloverCols.includes('next_retry_at'), true)
+  assert.equal(rolloverCols.includes('error_kind'), true)
   const embTable = rt.store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='embeddings'").get()
   assert.equal(embTable?.name, 'embeddings')
 
@@ -402,8 +407,8 @@ test('SQLite v3->v4 migration, local Float32Array vector BLOB + RRF hybrid searc
   assert.equal(rt.toolsApi.tools.length, 15)
   const mainCtx = { agent: { id: 'main-1', session: { header: { origin: 'main' } } } }
   const subCtx = { agent: { id: 'sub-1', session: { header: { origin: 'subagent' } } } }
-  assert.equal(harness.toolOptions.get('memory_dream_now').when(mainCtx), false)
-  assert.equal(harness.toolOptions.get('memory_digest_now').when(mainCtx), false)
+  assert.equal(harness.toolOptions.get('memory_dream_now').when(mainCtx), true)
+  assert.equal(harness.toolOptions.get('memory_digest_now').when(mainCtx), true)
   assert.equal(harness.toolOptions.get('memory_rollback').when(mainCtx), false)
   assert.equal(harness.toolOptions.get('memory_search').when(mainCtx), true)
   // PROFILE is empty initially -> onboarding visible; once populated -> hidden
@@ -413,9 +418,10 @@ test('SQLite v3->v4 migration, local Float32Array vector BLOB + RRF hybrid searc
   // Subagent only exposes read-only tools
   assert.equal(harness.toolOptions.get('memory_search').when(subCtx), true)
   assert.equal(harness.toolOptions.get('memory_buffer_add').when(subCtx), false)
-  // Flip tools.profile -> 'full' via volatile update exposes admin tools
+  // Flip tools.profile -> 'full' via volatile update exposes admin tools (including memory_rollback)
   updateVolatile(harness.schemaCfg.tools.profile, createVolatile('full'))
   assert.equal(harness.toolOptions.get('memory_dream_now').when(mainCtx), true)
+  assert.equal(harness.toolOptions.get('memory_rollback').when(mainCtx), true)
 
   // 4. RRF merge + default vector off vs hot-enabled vector search
   await lessonApi.upsertLesson(dir, {

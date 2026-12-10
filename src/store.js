@@ -3,7 +3,7 @@ import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { parseAnchor } from './util.js'
 
-const SCHEMA_VERSION = 4
+const SCHEMA_VERSION = 5
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS messages (
@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS rollover_state (
   attempts INTEGER NOT NULL DEFAULT 0,
   error TEXT,
   completed_at INTEGER,
+  updated_at INTEGER,
+  lease_expires_at INTEGER,
+  next_retry_at INTEGER,
+  error_kind TEXT,
   PRIMARY KEY (logical_date, scope)
 );
 
@@ -143,6 +147,19 @@ export function createMemoryStore(dbPath) {
     }
     if (!sessionCols.has('scene_mode')) {
       db.exec('ALTER TABLE session_state ADD COLUMN scene_mode TEXT;')
+    }
+    const rolloverCols = new Set(db.prepare("PRAGMA table_info('rollover_state')").all().map(col => col.name))
+    if (!rolloverCols.has('updated_at')) {
+      db.exec('ALTER TABLE rollover_state ADD COLUMN updated_at INTEGER;')
+    }
+    if (!rolloverCols.has('lease_expires_at')) {
+      db.exec('ALTER TABLE rollover_state ADD COLUMN lease_expires_at INTEGER;')
+    }
+    if (!rolloverCols.has('next_retry_at')) {
+      db.exec('ALTER TABLE rollover_state ADD COLUMN next_retry_at INTEGER;')
+    }
+    if (!rolloverCols.has('error_kind')) {
+      db.exec('ALTER TABLE rollover_state ADD COLUMN error_kind TEXT;')
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
   }
@@ -248,22 +265,38 @@ export function createMemoryStore(dbPath) {
   const stmtClearEmbeddings = db.prepare('DELETE FROM embeddings')
   const stmtGetRollover = db.prepare('SELECT * FROM rollover_state WHERE logical_date = ? AND scope = ?')
   const stmtUpsertRollover = db.prepare(`
-    INSERT INTO rollover_state (logical_date, scope, status, attempts, error, completed_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO rollover_state
+      (logical_date, scope, status, attempts, error, completed_at, updated_at, lease_expires_at, next_retry_at, error_kind)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(logical_date, scope) DO UPDATE SET
       status = excluded.status,
       attempts = excluded.attempts,
       error = excluded.error,
-      completed_at = excluded.completed_at
+      completed_at = excluded.completed_at,
+      updated_at = excluded.updated_at,
+      lease_expires_at = excluded.lease_expires_at,
+      next_retry_at = excluded.next_retry_at,
+      error_kind = excluded.error_kind
   `)
   const stmtPendingDates = db.prepare(`
-    SELECT DISTINCT m.logical_date
-    FROM messages m
+    SELECT
+      m.logical_date AS logical_date,
+      r.status AS status,
+      r.attempts AS attempts,
+      r.error AS error,
+      r.completed_at AS completed_at,
+      r.updated_at AS updated_at,
+      r.lease_expires_at AS lease_expires_at,
+      r.next_retry_at AS next_retry_at,
+      r.error_kind AS error_kind
+    FROM (
+      SELECT DISTINCT logical_date, scope
+      FROM messages
+      WHERE scope = ? AND logical_date < ?
+    ) m
     LEFT JOIN rollover_state r
       ON r.logical_date = m.logical_date AND r.scope = m.scope
-    WHERE m.scope = ?
-      AND m.logical_date < ?
-      AND (r.status IS NULL OR r.status != 'done')
+    WHERE r.status IS NULL OR r.status != 'done'
     ORDER BY m.logical_date ASC
   `)
 
@@ -675,12 +708,77 @@ export function createMemoryStore(dbPath) {
     const attempts = patch.attempts !== undefined ? patch.attempts : (prev?.attempts ?? 0)
     const error = patch.error !== undefined ? patch.error : (prev?.error ?? null)
     const completedAt = patch.completedAt !== undefined ? patch.completedAt : (prev?.completed_at ?? null)
-    stmtUpsertRollover.run(logicalDate, scope, status, attempts, error, completedAt)
+    const updatedAt = patch.updatedAt !== undefined ? patch.updatedAt : Date.now()
+    const leaseExpiresAt = patch.leaseExpiresAt !== undefined ? patch.leaseExpiresAt : (prev?.lease_expires_at ?? null)
+    const nextRetryAt = patch.nextRetryAt !== undefined ? patch.nextRetryAt : (prev?.next_retry_at ?? null)
+    const errorKind = patch.errorKind !== undefined ? patch.errorKind : (prev?.error_kind ?? null)
+    stmtUpsertRollover.run(
+      logicalDate,
+      scope,
+      status,
+      attempts,
+      error,
+      completedAt,
+      updatedAt,
+      leaseExpiresAt,
+      nextRetryAt,
+      errorKind,
+    )
     return getRolloverState(logicalDate, scope)
   }
 
+  function tryAcquireRolloverLease(logicalDate, scope = 'default', { nowMs = Date.now(), leaseMs = 600_000 } = {}) {
+    db.exec('BEGIN IMMEDIATE;')
+    try {
+      const prev = getRolloverState(logicalDate, scope)
+      if (prev?.status === 'running' && typeof prev.lease_expires_at === 'number' && prev.lease_expires_at > nowMs) {
+        db.exec('COMMIT;')
+        return { acquired: false, reason: 'LEASE_ACTIVE', row: prev }
+      }
+      const attempts = (prev?.attempts ?? 0) + 1
+      const leaseExpiresAt = nowMs + Math.max(1000, leaseMs)
+      stmtUpsertRollover.run(
+        logicalDate,
+        scope,
+        'running',
+        attempts,
+        null,
+        prev?.completed_at ?? null,
+        nowMs,
+        leaseExpiresAt,
+        null,
+        null,
+      )
+      const row = getRolloverState(logicalDate, scope)
+      db.exec('COMMIT;')
+      return {
+        acquired: true,
+        attempts,
+        recoveredLease: prev?.status === 'running',
+        row,
+      }
+    } catch (error) {
+      try { db.exec('ROLLBACK;') } catch {}
+      throw error
+    }
+  }
+
+  function listPendingRolloverEntries(currentLogicalDate, scope = 'default') {
+    return stmtPendingDates.all(scope, currentLogicalDate).map(row => ({
+      logicalDate: row.logical_date,
+      status: row.status ?? 'pending',
+      attempts: row.attempts ?? 0,
+      error: row.error ?? null,
+      errorKind: row.error_kind ?? null,
+      completedAt: row.completed_at ?? null,
+      updatedAt: row.updated_at ?? null,
+      leaseExpiresAt: row.lease_expires_at ?? null,
+      nextRetryAt: row.next_retry_at ?? null,
+    }))
+  }
+
   function listPendingRolloverDates(currentLogicalDate, scope = 'default') {
-    return stmtPendingDates.all(scope, currentLogicalDate).map(row => row.logical_date)
+    return listPendingRolloverEntries(currentLogicalDate, scope).map(entry => entry.logicalDate)
   }
 
   function deleteMessages({ anchor, date, keyword, sessionId, scope } = {}) {
@@ -778,6 +876,8 @@ export function createMemoryStore(dbPath) {
     resetSessionDeltaCursor,
     getRolloverState,
     setRolloverState,
+    tryAcquireRolloverLease,
+    listPendingRolloverEntries,
     listPendingRolloverDates,
     deleteMessages,
     rebuildFts,

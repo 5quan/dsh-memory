@@ -174,6 +174,7 @@ test('E2E workflow across all 15 M1-M5 tools including lessons, context expansio
   const approvedMsg = await runTool('memory_buffer_manage', {
     action: 'approve',
     ids: [extractedId],
+    settleNow: false,
     reason: '用户确认通过',
   })
   assert.equal(approvedMsg.includes('approved'), true)

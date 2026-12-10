@@ -75,7 +75,9 @@ test('store migrates v2 archive.sqlite cleanly to v3 with injected_lessons colum
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
   })
 
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4)
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5)
+  const rolloverCols = store.db.prepare("PRAGMA table_info('rollover_state')").all().map(c => c.name)
+  assert.equal(rolloverCols.includes('lease_expires_at'), true)
   const cols = store.db.prepare("PRAGMA table_info('session_state')").all().map(c => c.name)
   assert.equal(cols.includes('injected_lessons'), true)
   assert.equal(cols.includes('scene_mode'), true)

@@ -153,6 +153,10 @@ export function createIngestApi({ ctx, config, store, rolloverApi, bufferApi, cl
       }
     }
 
+    if (res.inserted && touchIdle && entry.role === 'assistant') {
+      rolloverApi?.notifyModelReady?.({ scope })
+    }
+
     return res.inserted
   }
 

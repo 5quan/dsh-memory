@@ -15,7 +15,7 @@ const USAGE_GUIDANCE = [
   '- 查历史/回溯：`memory_search`（可带 `contextTurns` 展开上下文）、`memory_read_context`、`memory_journal_read`、`memory_history_browse`（L0/L1->L2）。',
   '- 记偏好/实体/避坑：`memory_buffer_add`（严禁密钥明文）、`memory_entity_manage`、`memory_lesson_manage`、`memory_onboarding`。',
   '- 晨报/纠偏/模式/遗忘：`memory_briefing`、`memory_buffer_manage`、`memory_forget`、`memory_mode_set`（`full`/`read-only`/`off` 与 `work`/`chat`）。',
-  '- 运维/回滚/重填画像：需手动日结、做梦、回滚或重填冷启动时，若对应工具未暴露，请提示用户在插件设置中将 `tools.profile` 切为 `full`。',
+  '- 运维/补跑/回滚：需要立即补跑日结或触发 Dream 整理时，可直接使用 `memory_digest_now` / `memory_dream_now`；高危的 `memory_rollback` 默认隐藏，需用户在插件设置中将 `tools.profile` 切为 `full`。',
 ].join('\n')
 
 function sha256Text(text) {

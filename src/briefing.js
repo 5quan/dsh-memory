@@ -68,11 +68,15 @@ function formatBriefingMarkdown({
   commitments = [],
   attentionCommitments = [],
   goalDrift = null,
+  rolloverAlerts = [],
 }) {
   const lines = [`# ${date} 每日记忆晨报`]
 
   if (yesterday) {
-    lines.push('', `### 昨日日报亮点（${yesterday.date}）`)
+    const yesterdayHeading = yesterday.diffDays > 1
+      ? `### 最近日报亮点（${yesterday.date} · ${yesterday.diffDays} 天前）`
+      : `### 昨日日报亮点（${yesterday.date}）`
+    lines.push('', yesterdayHeading)
     const h = yesterday.highlights
     if (h.decisions.length > 0) {
       lines.push('**做出的决定**：', ...h.decisions.map(item => `- ${item}`))
@@ -91,6 +95,20 @@ function formatBriefingMarkdown({
     }
   } else {
     lines.push('', '### 昨日日报亮点', '- （暂无历史日报）')
+  }
+
+  if (rolloverAlerts.length > 0) {
+    lines.push('', `### 待补跑 / 异常日结提醒（${rolloverAlerts.length} 天）`)
+    for (const alert of rolloverAlerts) {
+      const statusLabel = alert.status === 'failed'
+        ? `日结失败${alert.errorKind ? `·${alert.errorKind}` : ''}`
+        : alert.status === 'running'
+          ? '上次进程中断待回收'
+          : '待补跑日结'
+      const reasonText = alert.error ? `：${clipText(alert.error, 120)}` : ''
+      lines.push(`- [${alert.logicalDate}] ${statusLabel}${reasonText}`)
+    }
+    lines.push('- 说明：账号/模型就绪后会在后台自动补跑追赶；也可立即调用 `memory_digest_now({ date })` 手动生成。')
   }
 
   const displayedPending = maxPendingItems > 0 ? pending.slice(0, maxPendingItems) : pending
@@ -167,6 +185,7 @@ export function createBriefingApi({
       if (raw) {
         yesterday = {
           date: yesterdayDate,
+          diffDays: dateDiffDays(yesterdayDate, todayDate),
           path: journalApi.journalPath(config.home, yesterdayDate),
           highlights: extractJournalHighlights(raw),
         }
@@ -176,6 +195,17 @@ export function createBriefingApi({
     const active = bufferApi.listItems({ scope, statuses: ['pending', 'approved'] })
     const pending = active.filter(item => item.status === 'pending')
     const approved = active.filter(item => item.status === 'approved')
+
+    const nowMs = clock.now()
+    const rolloverAlerts = typeof store.listPendingRolloverEntries === 'function'
+      ? store.listPendingRolloverEntries(todayDate, scope).filter((entry) => {
+        if (entry.status === 'failed') return true
+        if (entry.status === 'running') {
+          return typeof entry.leaseExpiresAt !== 'number' || entry.leaseExpiresAt <= nowMs
+        }
+        return entry.status === 'pending' && journalApi.readJournal(config.home, entry.logicalDate) === ''
+      })
+      : []
 
     const meta = store.getMeta(metaKey(scope))
     const cooldownDays = config.briefing?.cooldownDays ?? 1
@@ -200,7 +230,8 @@ export function createBriefingApi({
       || pending.length > 0
       || approved.length > 0
       || attentionCommitments.length > 0
-      || goalDrift,
+      || goalDrift
+      || rolloverAlerts.length > 0,
     )
     const markdown = formatBriefingMarkdown({
       date: todayDate,
@@ -211,6 +242,7 @@ export function createBriefingApi({
       commitments: openCommitments,
       attentionCommitments,
       goalDrift,
+      rolloverAlerts,
     })
 
     return {
@@ -219,6 +251,7 @@ export function createBriefingApi({
       hasContent,
       alreadyDelivered,
       yesterday,
+      rolloverAlerts,
       buffer: {
         pending,
         approved,
@@ -269,13 +302,13 @@ export function createBriefingApi({
 
     const minPendingToPrompt = config.briefing?.minPendingToPrompt ?? 1
     if (briefing.buffer.totalPending > 0 && briefing.buffer.totalPending >= minPendingToPrompt) {
-      let confirmHint = '请向用户简明展示待确认条目编号与内容供一键批量批准（approve）或驳回（reject），随后调用 `memory_briefing`（`action: "confirm"`）提交；默认仅批准标记待日结写入以保缓存，若要求立刻生效可传 `settleNow: true`。'
+      let confirmHint = '请向用户简明展示待确认条目编号与内容供一键批量批准（approve）或驳回（reject），随后调用 `memory_briefing`（`action: "confirm"`）提交；默认会立即落盘生效，仅需延后时传 `settleNow: false`。'
       if (uiMode === 'show_view') {
-        confirmHint = '可用 `show_view` 展示昨日亮点与待确认条目勾选卡片（或用 `ask_user` 询问），收到提交后调用 `memory_briefing`（`action: "confirm"`）批量 `approve`/`reject`（可选 `settleNow: true` 立即落盘）。'
+        confirmHint = '可用 `show_view` 展示昨日亮点与待确认条目勾选卡片（或用 `ask_user` 询问），收到提交后调用 `memory_briefing`（`action: "confirm"`）批量 `approve`/`reject`（默认立即落盘生效）。'
       } else if (uiMode === 'ask_user') {
-        confirmHint = '可用 `ask_user` 提供批量通过/逐条筛选/暂不处理选项，收到选择后调用 `memory_briefing`（`action: "confirm"`）更新状态（可选 `settleNow: true`）。'
+        confirmHint = '可用 `ask_user` 提供批量通过/逐条筛选/暂不处理选项，收到选择后调用 `memory_briefing`（`action: "confirm"`）更新状态（默认立即落盘生效）。'
       } else if (uiMode === 'ask_user_question') {
-        confirmHint = '可调用 `memory_briefing`（`action: "confirm", interactive: true`）或 `ask_user_question` 弹出低摩擦批量勾选卡片，完成确认与可选立即落盘。'
+        confirmHint = '可调用 `memory_briefing`（`action: "confirm", interactive: true`）或 `ask_user_question` 弹出低摩擦批量勾选卡片，完成确认与立即落盘。'
       }
       parts.push(confirmHint)
     }
@@ -287,7 +320,7 @@ export function createBriefingApi({
     approveIds = [],
     rejectIds = [],
     reason,
-    settleNow = false,
+    settleNow = true,
     scope = 'default',
   } = {}) {
     const rejectList = [...new Set((Array.isArray(rejectIds) ? rejectIds : []).map(id => String(id ?? '').trim()).filter(Boolean))]
@@ -325,7 +358,7 @@ export function createBriefingApi({
         lessonApi,
         config,
       })
-      if (settlement.profile.committed.length > 0) {
+      if (settlement.committedCount > 0) {
         contextApi?.invalidateSnapshots?.()
       }
     }
@@ -396,8 +429,8 @@ export function createBriefingApi({
           header: '写入时机',
           question: '已批准的条目何时写入核心画像/实体卡？',
           options: [
-            { label: '日结时统一写入 (Recommended)', description: '保住今日 Prompt Prefix Cache，夜间空闲日结落盘' },
-            { label: '立即落盘生效', description: '立刻写入 PROFILE.md / entities 并刷新快照' },
+            { label: '立即落盘生效 (Recommended)', description: '立刻写入 PROFILE.md / entities / lessons 并刷新快照，消除半态' },
+            { label: '延后至日结再写入', description: '保住今日 Prompt Prefix Cache，下次日结时统一落盘' },
           ],
         },
       ],
@@ -425,7 +458,7 @@ export function createBriefingApi({
       : []
 
     const settleChoice = byId.get('settle_policy')?.selected?.[0] ?? ''
-    const shouldSettle = settleNow !== undefined ? settleNow : settleChoice.includes('立即落盘')
+    const shouldSettle = settleNow !== undefined ? settleNow : !settleChoice.includes('延后')
 
     const result = await confirmItems({
       approveIds,

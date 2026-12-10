@@ -79,8 +79,6 @@ function formatContextWindowLines(ctxRes, { maxCharsPerMessage = 800, maxTotalCh
 }
 
 const COMPACT_HIDDEN_ADMIN_TOOLS = new Set([
-  'memory_dream_now',
-  'memory_digest_now',
   'memory_rollback',
 ])
 
@@ -425,13 +423,13 @@ export function createToolsApi({
 
     defineMemoryTool({
       name: 'memory_buffer_manage',
-      description: 'List, approve, or reject pending items in the daily memory buffer so the user can review and choose what gets committed. Note: "approve" marks items ready for settlement at daily rollover (preserving today\'s frozen prefix cache) unless settleNow is true.',
+      description: 'List, approve, or reject pending items in the daily memory buffer (for ad-hoc review outside morning briefing). Note: "approve" immediately settles approved items to disk and refreshes snapshots by default unless settleNow is explicitly set to false.',
       parameters: {
         action: { type: 'string', enum: ['list', 'approve', 'reject'], required: true, description: 'Action to run on buffer items.' },
         ids: { type: 'array', items: { type: 'string' }, description: 'Buffer item IDs for approve/reject.' },
         date: { type: 'string', description: 'Optional logical date filter (YYYY-MM-DD) for list.' },
         reason: { type: 'string', description: 'Optional reason recorded on status change.' },
-        settleNow: { type: 'boolean', description: 'When action is "approve", if true, immediately settle approved profile/entity buffer items to disk and refresh snapshots.' },
+        settleNow: { type: 'boolean', description: 'When action is "approve", defaults to true (immediately settles approved profile/entity/lesson items to disk and refreshes snapshots); pass false to defer until daily rollover.' },
       },
       output: stringOutput,
       async execute(args, exec) {
@@ -456,7 +454,7 @@ export function createToolsApi({
           return `Please provide at least one item id in "ids" to ${args.action}.`
         }
 
-        if (args.action === 'approve' && args.settleNow === true && briefingApi) {
+        if (args.action === 'approve' && args.settleNow !== false && briefingApi) {
           const res = await briefingApi.confirmItems({
             approveIds: ids,
             reason: args.reason,
@@ -480,7 +478,8 @@ export function createToolsApi({
         }
 
         const nextStatus = args.action === 'approve' ? 'approved' : 'rejected'
-        const existingItems = args.settleNow === true ? bufferApi.listItems({ scope, statuses: ['pending', 'approved'] }) : []
+        const shouldSettle = args.action === 'approve' && args.settleNow !== false
+        const existingItems = shouldSettle ? bufferApi.listItems({ scope, statuses: ['pending', 'approved'] }) : []
         const updated = await bufferApi.updateStatuses(ids, nextStatus, {
           by: 'user',
           reason: args.reason,
@@ -488,11 +487,11 @@ export function createToolsApi({
         if (updated.length === 0) {
           return 'No matching buffer items found.'
         }
-        if (nextStatus === 'approved' && args.settleNow === true && profileApi) {
+        if (nextStatus === 'approved' && shouldSettle && profileApi) {
           const updatedSet = new Set(updated)
           const dates = existingItems.filter(i => updatedSet.has(i.id)).map(i => i.logical_date)
           const settlement = await bufferApi.settleDates({ dates, scope, store, profileApi, entityApi, lessonApi, config })
-          if (settlement.profile.committed.length > 0) contextApi?.invalidateSnapshots?.()
+          if (settlement.committedCount > 0) contextApi?.invalidateSnapshots?.()
           return `Updated ${updated.length} buffer item(s) to "approved": ${updated.join(', ')}. Immediate settlement committed ${settlement.committedCount} item(s).`
         }
         if (nextStatus === 'approved') {
@@ -583,12 +582,27 @@ export function createToolsApi({
           signal: exec.signal,
         })
         if (res.skipped) {
+          if (res.reason === 'ALREADY_EXISTS') {
+            store.setRolloverState(targetDate, scope, {
+              status: 'done',
+              completedAt: clock.now(),
+              error: null,
+              errorKind: null,
+              leaseExpiresAt: null,
+              nextRetryAt: null,
+              updatedAt: clock.now(),
+            })
+          }
           return `Digest skipped for ${targetDate}: ${res.reason}.`
         }
         store.setRolloverState(targetDate, scope, {
           status: 'done',
           completedAt: clock.now(),
           error: null,
+          errorKind: null,
+          leaseExpiresAt: null,
+          nextRetryAt: null,
+          updatedAt: clock.now(),
         })
         contextApi.invalidateSnapshots()
         const entityCountText = res.entitySettlement
@@ -1084,7 +1098,7 @@ export function createToolsApi({
         date: { type: 'string', description: 'Optional logical date (YYYY-MM-DD).' },
         approveIds: { type: 'array', items: { type: 'string' }, description: 'Buffer item IDs to approve.' },
         rejectIds: { type: 'array', items: { type: 'string' }, description: 'Buffer item IDs to reject.' },
-        settleNow: { type: 'boolean', description: 'If true on confirm, immediately settle approved items into PROFILE.md/entities and refresh snapshots.' },
+        settleNow: { type: 'boolean', description: 'Defaults to true on confirm — immediately settles approved items into PROFILE.md/entities/lessons and refreshes snapshots; pass false to defer until daily rollover.' },
         interactive: { type: 'boolean', description: 'If true on confirm without explicit IDs, invoke host userQuestions multi-select card when available.' },
         reason: { type: 'string', description: 'Optional confirmation or commitment status reason.' },
         commitmentSummary: { type: 'string', description: 'Commitment description when action="add_commitment".' },
@@ -1177,7 +1191,7 @@ export function createToolsApi({
           approveIds: args.approveIds,
           rejectIds: args.rejectIds,
           reason: args.reason,
-          settleNow: args.settleNow === true,
+          settleNow: args.settleNow !== false,
           scope,
         })
         briefingApi.markDelivered({ date: args.date?.trim() || undefined, scope, sessionId })

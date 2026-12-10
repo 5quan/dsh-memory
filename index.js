@@ -194,6 +194,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
   if (deps.startTimer !== false) {
     ctx.effect(() => rolloverApi.startTimer(), 'dsh-memory: rollover timer')
   }
+  ctx.effect(() => () => rolloverApi.stopReadyTimer?.(), 'dsh-memory: readiness timer cleanup')
 
   let readyPromise = Promise.resolve()
   if (deps.autoCatchUp !== false) {
