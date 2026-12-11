@@ -1,3 +1,5 @@
+> **[已合并迁移]** 本插件已合并至单仓双包 Monorepo [`5quan/dsh-ctrl`](https://github.com/5quan/dsh-ctrl) 的 `packages/dsh-memory/` 目录（完整保留全部 Git 提交历史）。后续 Issue、PR 与开发请统一在 `5quan/dsh-ctrl` 提交，本仓库仅保留为只读历史备份。
+
 # `dsh-memory` 功能清单与使用说明书
 
 面向 DeepSeek Harness（DSH）个人秘书体系的独立按日期持久化记忆插件（Cordis Plugin `dsh-memory`）。
