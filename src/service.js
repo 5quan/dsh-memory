@@ -1,11 +1,59 @@
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve, sep } from 'node:path'
 import { snapshotLiveConfig } from './config.js'
-import { MemoryGuardError } from './guard.js'
+import { checkMemorySafety, MemoryGuardError } from './guard.js'
 import { estimateTokens, logicalDateOf } from './util.js'
 
 export const SERVICE_NAME = 'dshMemory'
 export const DAY_ROLLED_OVER_EVENT = 'dsh-memory/day-rolled-over'
 
 const ALLOWED_EXTERNAL_SOURCES = new Set(['explicit', 'correction', 'extracted', 'dream'])
+const DOC_CONTENT_MAX = 200_000
+const DOC_SLUG_RE = /^[a-zA-Z0-9\u3400-\u9FFF\uF900-\uFAFF][a-zA-Z0-9\u3400-\u9FFF\uF900-\uFAFF._-]{0,120}$/
+const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+const JOURNAL_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function docError(code, message, details = {}) {
+  const error = new Error(message)
+  error.code = code
+  error.details = details
+  return error
+}
+
+function assertCleanDocSlug(rawKey, kind) {
+  const key = typeof rawKey === 'string' ? rawKey.trim() : ''
+  if (
+    !key
+    || key.includes('..')
+    || key.includes('/')
+    || key.includes('\\')
+    || key.includes('\0')
+    || key.includes(':')
+    || WIN_RESERVED_RE.test(key)
+    || !DOC_SLUG_RE.test(key)
+  ) {
+    throw docError('INVALID_ARGUMENT', `Invalid ${kind} key.`)
+  }
+  return key
+}
+
+function resolveDocInside(baseDir, fileName) {
+  const root = resolve(baseDir)
+  const target = resolve(root, fileName)
+  if (!target.startsWith(`${root}${sep}`)) {
+    throw docError('PATH_TRAVERSAL', 'Path escapes memory directory.')
+  }
+  return target
+}
+
+function atomicWriteDocSync(filePath, content) {
+  const dir = dirname(filePath)
+  mkdirSync(dir, { recursive: true })
+  const tmpPath = join(dir, `.tmp.${process.pid}.${randomUUID().slice(0, 8)}`)
+  writeFileSync(tmpPath, content, 'utf8')
+  renameSync(tmpPath, filePath)
+}
 
 export function createPublicService({
   config,
@@ -17,6 +65,7 @@ export function createPublicService({
   onboardingApi,
   commitmentsApi,
   vectorApi,
+  contextApi,
   clock = { now: () => Date.now() },
 }) {
   function getCurrentLogicalDate() {
@@ -256,6 +305,110 @@ export function createPublicService({
     return commitmentsApi ? commitmentsApi.getLatestGoalDriftAudit(options) : null
   }
 
+  function resolveDocTarget(kindInput, keyInput, { writable = false } = {}) {
+    const kind = String(kindInput ?? '').trim()
+    const home = typeof config?.home === 'string' ? config.home.trim() : ''
+    if (!home) {
+      throw docError('INVALID_ARGUMENT', 'dsh-memory home directory is not configured.')
+    }
+    if (kind === 'profile') {
+      return {
+        kind,
+        key: '',
+        editable: true,
+        filePath: resolve(home, 'PROFILE.md'),
+      }
+    }
+    if (kind === 'entity') {
+      const slug = assertCleanDocSlug(keyInput, 'entity')
+      return {
+        kind,
+        key: slug,
+        editable: true,
+        filePath: resolveDocInside(join(home, 'entities'), `${slug}.md`),
+      }
+    }
+    if (kind === 'lesson') {
+      const slug = assertCleanDocSlug(keyInput, 'lesson')
+      return {
+        kind,
+        key: slug,
+        editable: true,
+        filePath: resolveDocInside(join(home, 'lessons'), `${slug}.md`),
+      }
+    }
+    if (kind === 'journal') {
+      if (writable) {
+        throw docError('IMMUTABLE_DOCUMENT', 'Daily journals are immutable and cannot be edited directly.')
+      }
+      const date = typeof keyInput === 'string' ? keyInput.trim() : ''
+      if (!JOURNAL_DATE_RE.test(date)) {
+        throw docError('INVALID_ARGUMENT', 'Journal key must be YYYY-MM-DD.')
+      }
+      return {
+        kind,
+        key: date,
+        editable: false,
+        filePath: resolveDocInside(join(home, 'journals'), `${date}.md`),
+      }
+    }
+    throw docError('INVALID_ARGUMENT', `Unsupported memory kind "${kind}".`)
+  }
+
+  function readMemoryDoc({ kind, key } = {}) {
+    const target = resolveDocTarget(kind, key, { writable: false })
+    try {
+      const content = readFileSync(target.filePath, 'utf8')
+      return {
+        kind: target.kind,
+        key: target.key,
+        exists: true,
+        content,
+        editable: target.editable,
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return {
+          kind: target.kind,
+          key: target.key,
+          exists: false,
+          content: '',
+          editable: target.editable,
+        }
+      }
+      throw error
+    }
+  }
+
+  function saveMemoryDoc({ kind, key, content } = {}) {
+    const target = resolveDocTarget(kind, key, { writable: true })
+    if (typeof content !== 'string') {
+      throw docError('INVALID_ARGUMENT', 'content must be a string.')
+    }
+    if (content.length > DOC_CONTENT_MAX) {
+      throw docError('INVALID_ARGUMENT', `content must be at most ${DOC_CONTENT_MAX} characters.`)
+    }
+    const safety = checkMemorySafety(content, {
+      blockPromptInjection: config.guard?.blockPromptInjection !== false,
+    })
+    if (safety.detected) {
+      throw new MemoryGuardError(safety.code, safety.message, {
+        kind: safety.kind,
+        docKind: target.kind,
+        key: target.key,
+      })
+    }
+    atomicWriteDocSync(target.filePath, content)
+    contextApi?.invalidateSnapshots?.()
+    return {
+      ok: true,
+      kind: target.kind,
+      key: target.key,
+      chars: content.length,
+      snapshotsInvalidated: typeof contextApi?.invalidateSnapshots === 'function',
+    }
+  }
+
   return Object.freeze({
     contractVersion: 1,
     serviceName: SERVICE_NAME,
@@ -271,6 +424,8 @@ export function createPublicService({
     matchLessons,
     getLesson,
     listLessons,
+    readMemoryDoc,
+    saveMemoryDoc,
     submitBufferCandidate,
     getOnboardingState,
     submitOnboarding,

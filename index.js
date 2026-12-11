@@ -183,6 +183,7 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
     onboardingApi,
     commitmentsApi,
     vectorApi,
+    contextApi: snapshotFacade,
     clock,
   })
 
