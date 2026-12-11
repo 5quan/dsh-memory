@@ -182,7 +182,7 @@ async function seedDatasetIntoHome(dir, dataset) {
     })
   }
 
-  const bufferApi = createBufferApi({ home: dir, config, profileApi, lessonApi, clock })
+  const bufferApi = createBufferApi({ home: dir, config, store, profileApi, lessonApi, clock })
   const vectorApi = createVectorApi({
     config,
     store,

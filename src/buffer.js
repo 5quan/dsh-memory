@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { checkDuplicateContent, detectPromptInjection, detectSecret, MemoryGuardError } from './guard.js'
+import { checkDuplicateContent, computeContentHash, detectPromptInjection, detectSecret, MemoryGuardError } from './guard.js'
 import * as defaultProfileApi from './profile.js'
 import { mergeUniqueTerms } from './util.js'
 
@@ -26,8 +26,10 @@ export function isValidTarget(target) {
   )
 }
 
-export function createBufferApi({ home, config, profileApi = defaultProfileApi, lessonApi, clock = { now: () => Date.now() } }) {
+export function createBufferApi({ home, config, store: indexStore = null, profileApi = defaultProfileApi, lessonApi, clock = { now: () => Date.now() } }) {
   let writeChain = Promise.resolve()
+  let backfilled = false
+  const standaloneFileCache = new Map()
 
   const queued = (task) => {
     const run = writeChain.then(task)
@@ -48,14 +50,23 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
     }
   }
 
-  function foldFile(filePath, byId) {
-    let raw = ''
+  function readFileEventsCached(filePath) {
+    let st
     try {
-      raw = readFileSync(filePath, 'utf8')
+      st = statSync(filePath)
     } catch (error) {
-      if (error?.code === 'ENOENT') return
+      if (error?.code === 'ENOENT') {
+        standaloneFileCache.delete(filePath)
+        return []
+      }
       throw error
     }
+    const cached = standaloneFileCache.get(filePath)
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.events
+    }
+    const raw = readFileSync(filePath, 'utf8')
+    const events = []
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim()
       if (trimmed === '') continue
@@ -65,7 +76,16 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
       } catch {
         continue
       }
-      if (!evt || typeof evt !== 'object' || typeof evt.id !== 'string') continue
+      if (evt && typeof evt === 'object' && typeof evt.id === 'string') {
+        events.push(evt)
+      }
+    }
+    standaloneFileCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, events })
+    return events
+  }
+
+  function foldFile(filePath, byId) {
+    for (const evt of readFileEventsCached(filePath)) {
       if (evt.event === 'create') {
         byId.set(evt.id, {
           id: evt.id,
@@ -116,14 +136,59 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
     return byId
   }
 
+  function ensureBackfilled() {
+    if (!indexStore || backfilled) return
+    const meta = indexStore.getMeta?.('buffer_sqlite_backfilled')
+    if (!meta) {
+      const items = [...loadFoldedMap().values()].map((item) => ({
+        ...item,
+        content_hash: item.content_hash || computeContentHash(item.content),
+      }))
+      indexStore.runInTransaction?.(() => {
+        indexStore.bulkUpsertBufferItems?.(items)
+        indexStore.setMeta?.(
+          'buffer_sqlite_backfilled',
+          { version: 1, at: clock.now(), count: items.length },
+          clock.now(),
+        )
+      })
+    }
+    backfilled = true
+  }
+
+  function rebuildIndexFromDisk() {
+    if (!indexStore) return { count: 0 }
+    standaloneFileCache.clear()
+    const items = [...loadFoldedMap().values()].map((item) => ({
+      ...item,
+      content_hash: item.content_hash || computeContentHash(item.content),
+    }))
+    indexStore.runInTransaction?.(() => {
+      indexStore.clearBufferItems?.()
+      indexStore.bulkUpsertBufferItems?.(items)
+      indexStore.setMeta?.(
+        'buffer_sqlite_backfilled',
+        { version: 1, at: clock.now(), count: items.length },
+        clock.now(),
+      )
+    })
+    backfilled = true
+    return { count: items.length }
+  }
+
   async function appendRawEvent(logicalDate, payload) {
     const filePath = bufferFilePath(home, logicalDate)
     await mkdir(bufferDir(home), { recursive: true })
     await appendFile(filePath, `${JSON.stringify(payload)}\n`, 'utf8')
+    standaloneFileCache.delete(filePath)
     return payload
   }
 
   function listItems({ scope, statuses, logicalDate, target } = {}) {
+    if (indexStore) {
+      ensureBackfilled()
+      return indexStore.listBufferItems({ scope, statuses, logicalDate, target })
+    }
     const all = [...loadFoldedMap(logicalDate).values()]
     return all.filter((item) => {
       if (scope && item.scope !== scope) return false
@@ -156,23 +221,52 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
       const scope = input.scope ?? 'default'
       const op = input.op ?? 'add'
       const section = input.section || '其他长期事实'
-      const activeItems = [...loadFoldedMap().values()]
       const profileEntries = target === 'profile' && profileApi
         ? profileApi.parseProfileEntries(profileApi.readProfile(home))
         : []
       const lessonEntries = target.startsWith('lesson:') && lessonApi
         ? (lessonApi.readLesson(home, target.slice('lesson:'.length).trim())?.entries ?? [])
         : []
-      const dup = checkDuplicateContent({
-        content,
-        scope,
-        target,
-        section,
-        op,
-        bufferItems: activeItems,
-        profileEntries,
-        lessonEntries,
-      })
+      let dup
+      if (indexStore) {
+        ensureBackfilled()
+        const contentHash = computeContentHash(content)
+        const existingItem = (op ?? 'add') === 'add' && contentHash
+          ? indexStore.findDuplicateBufferItem({ contentHash, scope, target, section, op })
+          : undefined
+        if (existingItem) {
+          dup = {
+            duplicate: true,
+            duplicateIn: 'buffer',
+            existingId: existingItem.id,
+            existingItem,
+            contentHash,
+          }
+        } else {
+          dup = checkDuplicateContent({
+            content,
+            scope,
+            target,
+            section,
+            op,
+            bufferItems: [],
+            profileEntries,
+            lessonEntries,
+          })
+        }
+      } else {
+        const activeItems = [...loadFoldedMap().values()]
+        dup = checkDuplicateContent({
+          content,
+          scope,
+          target,
+          section,
+          op,
+          bufferItems: activeItems,
+          profileEntries,
+          lessonEntries,
+        })
+      }
       if (dup.duplicate && input.allowDuplicate !== true) {
         return {
           ...(dup.existingItem ?? {}),
@@ -220,12 +314,23 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
         ...(typeof input.producer === 'string' && input.producer.trim() !== '' ? { producer: input.producer.trim() } : {}),
       }
       await appendRawEvent(logicalDate, event)
+      if (indexStore) {
+        indexStore.upsertBufferItem({
+          ...event,
+          status: 'pending',
+          history: [event],
+        })
+      }
       return { ...event, status: 'pending' }
     })
   }
 
   function hasAnchor(anchor, { scope, logicalDate } = {}) {
     if (!anchor) return false
+    if (indexStore) {
+      ensureBackfilled()
+      return indexStore.hasBufferAnchor(anchor, { scope, logicalDate })
+    }
     const items = [...loadFoldedMap(logicalDate).values()]
     return items.some((item) => {
       if (scope && item.scope !== scope) return false
@@ -240,7 +345,8 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
 
   function appendStatus({ id, logicalDate, status, at, by = 'system', reason, sourceType }) {
     return queued(async () => {
-      const date = logicalDate || loadFoldedMap().get(id)?.logical_date
+      if (indexStore) ensureBackfilled()
+      const date = logicalDate || (indexStore ? indexStore.getBufferItem(id)?.logical_date : loadFoldedMap().get(id)?.logical_date)
       if (!date) throw new Error(`Buffer item not found: ${id}`)
       const payload = {
         event: 'status',
@@ -252,26 +358,52 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
         ...(sourceType ? { source_type: sourceType } : {}),
       }
       await appendRawEvent(date, payload)
+      if (indexStore) {
+        indexStore.updateBufferItemStatus({
+          id,
+          status,
+          sourceType,
+          reason,
+          updatedAt: payload.at,
+          historyEvent: payload,
+        })
+      }
       return payload
     })
   }
 
   function updateStatuses(ids, status, { by = 'user', reason } = {}) {
     return queued(async () => {
-      const idSet = new Set(ids)
-      const items = [...loadFoldedMap().values()].filter(item => idSet.has(item.id))
+      let items
+      if (indexStore) {
+        ensureBackfilled()
+        items = indexStore.getBufferItemsByIds(ids)
+      } else {
+        const idSet = new Set(ids)
+        items = [...loadFoldedMap().values()].filter(item => idSet.has(item.id))
+      }
       const at = new Date(clock.now()).toISOString()
       const updated = []
+      const pendingSync = []
       for (const item of items) {
-        await appendRawEvent(item.logical_date, {
+        const payload = {
           event: 'status',
           id: item.id,
           status,
           at,
           by,
           ...(reason ? { reason } : {}),
-        })
+        }
+        await appendRawEvent(item.logical_date, payload)
+        pendingSync.push({ id: item.id, status, reason, updatedAt: at, historyEvent: payload })
         updated.push(item.id)
+      }
+      if (indexStore && pendingSync.length > 0) {
+        indexStore.runInTransaction?.(() => {
+          for (const entry of pendingSync) {
+            indexStore.updateBufferItemStatus(entry)
+          }
+        })
       }
       return updated
     })
@@ -291,26 +423,42 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
       return Promise.resolve([])
     }
     return queued(async () => {
-      const active = [...loadFoldedMap().values()].filter((item) => {
-        if (item.status !== 'pending' && item.status !== 'approved') return false
-        if (scope && item.scope !== scope) return false
-        const hitAnchor = Boolean(item.anchor && anchorSet.has(item.anchor))
-        const hitKeyword = lowerKeyword !== undefined && item.content.toLowerCase().includes(lowerKeyword)
-        const hitDate = forgetWholeDate && item.logical_date === date
-        return hitAnchor || hitKeyword || hitDate
-      })
+      let active
+      if (indexStore) {
+        ensureBackfilled()
+        active = indexStore.findBufferItemsForForget({ anchors: [...anchorSet], keyword, date, scope })
+      } else {
+        active = [...loadFoldedMap().values()].filter((item) => {
+          if (item.status !== 'pending' && item.status !== 'approved') return false
+          if (scope && item.scope !== scope) return false
+          const hitAnchor = Boolean(item.anchor && anchorSet.has(item.anchor))
+          const hitKeyword = lowerKeyword !== undefined && item.content.toLowerCase().includes(lowerKeyword)
+          const hitDate = forgetWholeDate && item.logical_date === date
+          return hitAnchor || hitKeyword || hitDate
+        })
+      }
       const at = new Date(clock.now()).toISOString()
       const rejected = []
+      const pendingSync = []
       for (const item of active) {
-        await appendRawEvent(item.logical_date, {
+        const payload = {
           event: 'status',
           id: item.id,
           status: 'rejected',
           at,
           by,
           reason,
-        })
+        }
+        await appendRawEvent(item.logical_date, payload)
+        pendingSync.push({ id: item.id, status: 'rejected', reason, updatedAt: at, historyEvent: payload })
         rejected.push(item.id)
+      }
+      if (indexStore && pendingSync.length > 0) {
+        indexStore.runInTransaction?.(() => {
+          for (const entry of pendingSync) {
+            indexStore.updateBufferItemStatus(entry)
+          }
+        })
       }
       return rejected
     })
@@ -318,9 +466,20 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
 
   function settleWithGate({ logicalDate, scope = 'default', store, config, filter, resolveOverwrite, applyItem }) {
     return queued(async () => {
-      const items = [...loadFoldedMap(logicalDate).values()].filter(
-        item => item.scope === scope && (item.status === 'pending' || item.status === 'approved') && filter(item),
-      )
+      let candidates
+      if (indexStore) {
+        ensureBackfilled()
+        candidates = indexStore.listBufferItems({
+          logicalDate,
+          scope,
+          statuses: ['pending', 'approved'],
+        })
+      } else {
+        candidates = [...loadFoldedMap(logicalDate).values()].filter(
+          item => item.scope === scope && (item.status === 'pending' || item.status === 'approved'),
+        )
+      }
+      const items = candidates.filter(filter)
       const committed = []
       const warnings = []
       const deferred = []
@@ -336,15 +495,27 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
             const originalSource = effectiveSource
             effectiveSource = 'extracted'
             const reasonCode = originalSource === 'correction' ? 'CORRECTION_ANCHOR_INVALID' : 'EXPLICIT_ANCHOR_INVALID'
-            await appendRawEvent(logicalDate, {
+            const downgradeReason = `${originalSource} anchor verification failed; downgraded to extracted`
+            const downgradePayload = {
               event: 'status',
               id: item.id,
               status: 'pending',
               source_type: 'extracted',
               at,
               by: 'system',
-              reason: `${originalSource} anchor verification failed; downgraded to extracted`,
-            })
+              reason: downgradeReason,
+            }
+            await appendRawEvent(logicalDate, downgradePayload)
+            if (indexStore) {
+              indexStore.updateBufferItemStatus({
+                id: item.id,
+                status: 'pending',
+                sourceType: 'extracted',
+                reason: downgradeReason,
+                updatedAt: at,
+                historyEvent: downgradePayload,
+              })
+            }
             warnings.push({ id: item.id, reason: reasonCode })
             deferred.push(item.id)
             continue
@@ -370,14 +541,24 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
           continue
         }
 
-        await appendRawEvent(logicalDate, {
+        const commitPayload = {
           event: 'status',
           id: item.id,
           status: 'committed',
           at,
           by: item.status === 'approved' ? 'user-approved' : 'auto-commit',
           reason: result.commitReason,
-        })
+        }
+        await appendRawEvent(logicalDate, commitPayload)
+        if (indexStore) {
+          indexStore.updateBufferItemStatus({
+            id: item.id,
+            status: 'committed',
+            reason: result.commitReason,
+            updatedAt: at,
+            historyEvent: commitPayload,
+          })
+        }
         committed.push(item.id)
       }
 
@@ -495,21 +676,48 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
 
   function closeNotesForDate({ logicalDate, scope = 'default' }) {
     return queued(async () => {
-      const notes = [...loadFoldedMap(logicalDate).values()].filter(
-        item => item.scope === scope && item.target === 'note' && (item.status === 'pending' || item.status === 'approved'),
-      )
+      let notes
+      if (indexStore) {
+        ensureBackfilled()
+        notes = indexStore.listBufferItems({
+          logicalDate,
+          scope,
+          target: 'note',
+          statuses: ['pending', 'approved'],
+        })
+      } else {
+        notes = [...loadFoldedMap(logicalDate).values()].filter(
+          item => item.scope === scope && item.target === 'note' && (item.status === 'pending' || item.status === 'approved'),
+        )
+      }
       const at = new Date(clock.now()).toISOString()
       const closed = []
+      const pendingSync = []
       for (const item of notes) {
-        await appendRawEvent(logicalDate, {
+        const payload = {
           event: 'status',
           id: item.id,
           status: 'committed',
           at,
           by: 'system',
           reason: 'archived to daily journal',
+        }
+        await appendRawEvent(logicalDate, payload)
+        pendingSync.push({
+          id: item.id,
+          status: 'committed',
+          reason: 'archived to daily journal',
+          updatedAt: at,
+          historyEvent: payload,
         })
         closed.push(item.id)
+      }
+      if (indexStore && pendingSync.length > 0) {
+        indexStore.runInTransaction?.(() => {
+          for (const entry of pendingSync) {
+            indexStore.updateBufferItemStatus(entry)
+          }
+        })
       }
       return closed
     })
@@ -565,5 +773,6 @@ export function createBufferApi({ home, config, profileApi = defaultProfileApi, 
     settleLessonsForDate,
     settleDates,
     closeNotesForDate,
+    rebuildIndexFromDisk,
   }
 }

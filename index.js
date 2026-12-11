@@ -34,8 +34,10 @@ export function createMemoryRuntime(ctx, rawConfig = {}, deps = {}) {
 
   const store = createMemoryStore(join(config.home, 'archive.sqlite'))
   ctx.effect(() => () => store.close(), 'dsh-memory: close archive.sqlite')
+  ctx.effect(() => entityApi.watchEntitiesDir(config.home), 'dsh-memory: watch entities')
+  ctx.effect(() => lessonApi.watchLessonsDir(config.home), 'dsh-memory: watch lessons')
 
-  const bufferApi = createBufferApi({ home: config.home, config, profileApi, lessonApi, clock })
+  const bufferApi = createBufferApi({ home: config.home, config, store, profileApi, lessonApi, clock })
   const commitmentsApi = createCommitmentsApi({ config, store, clock })
   const vectorApi = createVectorApi({
     config,

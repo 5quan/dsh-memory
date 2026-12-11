@@ -71,7 +71,7 @@ test('store migrates v1 archive.sqlite cleanly to v2 with memory_meta table', (t
   })
 
   const version = store.db.prepare('PRAGMA user_version').get().user_version
-  assert.equal(version, 5)
+  assert.equal(version, 6)
   const rolloverCols = store.db.prepare("PRAGMA table_info('rollover_state')").all().map(c => c.name)
   assert.equal(rolloverCols.includes('lease_expires_at'), true)
   const cols = store.db.prepare("PRAGMA table_info('session_state')").all().map(c => c.name)

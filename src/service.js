@@ -399,6 +399,12 @@ export function createPublicService({
       })
     }
     atomicWriteDocSync(target.filePath, content)
+    if (target.kind === 'entity') {
+      entityApi?.invalidateEntityCache?.(config.home, target.key)
+    } else if (target.kind === 'lesson') {
+      lessonApi?.invalidateLessonCache?.(config.home, target.key)
+    }
+    vectorApi?.markDirty?.()
     contextApi?.invalidateSnapshots?.()
     return {
       ok: true,

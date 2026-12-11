@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import { readProfile, parseProfileEntries } from './profile.js'
 
 const DEFAULT_DIMENSIONS = 128
@@ -222,6 +224,16 @@ function sha256Hex(text) {
   return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex').slice(0, 32)
 }
 
+function safeStatSig(targetPath) {
+  try {
+    const st = statSync(targetPath)
+    return `${st.mtimeMs}:${st.size}`
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return 'missing'
+    return 'err'
+  }
+}
+
 export function createVectorApi({
   config,
   store,
@@ -232,10 +244,39 @@ export function createVectorApi({
   embedder,
   clock = { now: () => Date.now() },
 }) {
+  let cachedLocalEmbedder = null
+  let cachedLocalDims = 0
+  let dirtyGeneration = 1
+  const lastSyncedByScope = new Map()
+  const decodedByScope = new Map()
+
+  function markDirty() {
+    dirtyGeneration += 1
+  }
+
   function activeEmbedder() {
     if (embedder && typeof embedder.embed === 'function') return embedder
     const dims = config?.retrieval?.vector?.dimensions ?? DEFAULT_DIMENSIONS
-    return createLocalEmbedder({ dimensions: dims })
+    if (!cachedLocalEmbedder || cachedLocalDims !== dims) {
+      cachedLocalEmbedder = createLocalEmbedder({ dimensions: dims })
+      cachedLocalDims = dims
+    }
+    return cachedLocalEmbedder
+  }
+
+  function computeCorpusSignature(scope, dims) {
+    const home = config?.home ?? ''
+    return [
+      scope,
+      dims,
+      dirtyGeneration,
+      entityApi?.getEntityCacheGeneration?.(home) ?? 0,
+      lessonApi?.getLessonCacheGeneration?.(home) ?? 0,
+      home ? safeStatSig(join(home, 'journals')) : 'none',
+      home ? safeStatSig(join(home, 'entities')) : 'none',
+      home ? safeStatSig(join(home, 'lessons')) : 'none',
+      home ? safeStatSig(join(home, 'PROFILE.md')) : 'none',
+    ].join('|')
   }
 
   function collectCorpusDocuments(scope = 'default') {
@@ -322,27 +363,42 @@ export function createVectorApi({
     return docs
   }
 
-  function syncIndex({ scope = 'default' } = {}) {
+  function syncIndex({ scope = 'default', force = false } = {}) {
     const emb = activeEmbedder()
+    const dims = emb.dimensions ?? DEFAULT_DIMENSIONS
+    const corpusSig = computeCorpusSignature(scope, dims)
+    const currentVersion = store.getEmbeddingVersion?.() ?? -1
+    const lastSynced = lastSyncedByScope.get(scope)
+    if (
+      !force
+      && lastSynced
+      && lastSynced.sig === corpusSig
+      && (currentVersion === -1 || lastSynced.embeddingVersion === currentVersion)
+    ) {
+      return { total: lastSynced.total, updated: 0, removed: 0, skipped: true }
+    }
+
     const docs = collectCorpusDocuments(scope)
-    const existingRows = store.listEmbeddings({ scope })
+    const existingRows = store.listEmbeddingHashes
+      ? store.listEmbeddingHashes({ scope })
+      : store.listEmbeddings({ scope })
     const existingByKey = new Map(existingRows.map(r => [r.docKey, r]))
     const currentKeys = new Set()
 
-    let updated = 0
-    let removed = 0
+    const upserts = []
+    const deletes = []
     const now = clock.now()
 
     for (const doc of docs) {
       currentKeys.add(doc.docKey)
-      const textHash = sha256Hex(`${emb.dimensions ?? DEFAULT_DIMENSIONS}::${doc.fullText}`)
+      const textHash = sha256Hex(`${dims}::${doc.fullText}`)
       const prev = existingByKey.get(doc.docKey)
-      if (prev && prev.textHash === textHash && prev.dims === (emb.dimensions ?? DEFAULT_DIMENSIONS)) {
+      if (prev && prev.textHash === textHash && prev.dims === dims) {
         continue
       }
       const vec = emb.embed(doc.fullText)
       const arr = vec instanceof Float32Array ? vec : new Float32Array(vec)
-      store.upsertEmbedding({
+      upserts.push({
         docKey: doc.docKey,
         kind: doc.kind,
         scope: doc.scope,
@@ -354,22 +410,62 @@ export function createVectorApi({
         vectorBlob: encodeFloat32(arr),
         updatedAt: now,
       })
-      updated += 1
     }
 
     for (const row of existingRows) {
       if (!currentKeys.has(row.docKey)) {
-        store.deleteEmbedding(row.docKey)
-        removed += 1
+        deletes.push(row.docKey)
       }
     }
 
-    return { total: docs.length, updated, removed }
+    if (upserts.length > 0 || deletes.length > 0) {
+      const applyMutations = () => {
+        for (const row of upserts) store.upsertEmbedding(row)
+        for (const docKey of deletes) store.deleteEmbedding(docKey)
+      }
+      if (typeof store.runInTransaction === 'function') {
+        store.runInTransaction(applyMutations)
+      } else {
+        applyMutations()
+      }
+    }
+
+    const finalVersion = store.getEmbeddingVersion?.() ?? -1
+    lastSyncedByScope.set(scope, {
+      sig: computeCorpusSignature(scope, dims),
+      embeddingVersion: finalVersion,
+      total: docs.length,
+    })
+
+    return { total: docs.length, updated: upserts.length, removed: deletes.length }
   }
 
   function reindexAll({ scope = 'default' } = {}) {
     store.clearEmbeddings()
-    return syncIndex({ scope })
+    markDirty()
+    return syncIndex({ scope, force: true })
+  }
+
+  function getDecodedEntriesForScope(scope) {
+    const version = store.getEmbeddingVersion?.() ?? -1
+    const cached = decodedByScope.get(scope)
+    if (cached && version !== -1 && cached.embeddingVersion === version) {
+      return cached.entries
+    }
+    const rows = store.listEmbeddings({ scope })
+    const entries = rows.map(row => ({
+      docKey: row.docKey,
+      kind: row.kind,
+      scope: row.scope,
+      logicalDate: row.logicalDate,
+      title: row.title,
+      snippet: row.snippet,
+      vector: decodeFloat32(row.vectorBlob),
+    }))
+    if (version !== -1) {
+      decodedByScope.set(scope, { embeddingVersion: version, entries })
+    }
+    return entries
   }
 
   function search({
@@ -395,12 +491,15 @@ export function createVectorApi({
     const threshold = minScore !== undefined ? minScore : (config?.retrieval?.vector?.minScore ?? 0.12)
     const safeLimit = Math.min(Math.max(Number.parseInt(limit, 10) || 10, 1), 50)
 
-    const rows = store.listEmbeddings({ kinds, scope, dateFrom, dateTo })
+    const kindSet = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds) : null
+    const entries = getDecodedEntriesForScope(scope)
     const hits = []
-    for (const row of rows) {
-      const dVec = decodeFloat32(row.vectorBlob)
-      if (dVec.length !== qVec.length) continue
-      const score = cosineSimilarity(qVec, dVec)
+    for (const row of entries) {
+      if (kindSet && !kindSet.has(row.kind)) continue
+      if (dateFrom && row.logicalDate && row.logicalDate < dateFrom) continue
+      if (dateTo && row.logicalDate && row.logicalDate > dateTo) continue
+      if (row.vector.length !== qVec.length) continue
+      const score = cosineSimilarity(qVec, row.vector)
       if (score >= threshold) {
         hits.push({
           docKey: row.docKey,
@@ -421,6 +520,7 @@ export function createVectorApi({
 
   return {
     dimensions: () => activeEmbedder().dimensions ?? DEFAULT_DIMENSIONS,
+    markDirty,
     syncIndex,
     reindexAll,
     search,

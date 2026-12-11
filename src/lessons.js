@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { readdirSync, readFileSync, statSync, unlinkSync, watch } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { computeContentHash, detectPromptInjection, detectSecret } from './guard.js'
 import { formatProfileMeta, parseMetaParts } from './profile.js'
 import {
@@ -13,6 +13,257 @@ import {
 
 export const LESSONS_DIR = 'lessons'
 const META_RE = /\s*`\[([^\]]+)\]`\s*$/
+const lessonHomeCaches = new Map()
+
+function safeStat(targetPath) {
+  try {
+    return statSync(targetPath)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null
+    throw error
+  }
+}
+
+function getCacheState(home) {
+  const key = resolve(String(home ?? ''))
+  let cache = lessonHomeCaches.get(key)
+  if (!cache) {
+    cache = {
+      homeKey: key,
+      initialized: false,
+      dirMtimeMs: null,
+      entriesBySlug: new Map(),
+      dirtySlugs: new Set(),
+      dirty: true,
+      generation: 1,
+      slugByLowerSlug: new Map(),
+      slugByLowerName: new Map(),
+      orderedList: [],
+      activeList: [],
+      watchRefCount: 0,
+      watcher: null,
+    }
+    lessonHomeCaches.set(key, cache)
+  }
+  return cache
+}
+
+function closeCacheWatcher(cache) {
+  if (!cache?.watcher) return
+  try {
+    cache.watcher.close()
+  } catch {}
+  cache.watcher = null
+}
+
+function ensureWatcherAttached(home, cache) {
+  if (!cache || cache.watchRefCount <= 0 || cache.watcher) return
+  const dir = lessonsDir(home)
+  if (!safeStat(dir)) return
+  try {
+    const watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+      cache.dirty = true
+      cache.generation += 1
+      if (typeof filename === 'string' && filename.endsWith('.md')) {
+        cache.dirtySlugs.add(filename.slice(0, -3))
+      }
+      if (!safeStat(dir)) {
+        closeCacheWatcher(cache)
+      }
+    })
+    watcher.on('error', () => {
+      cache.dirty = true
+      closeCacheWatcher(cache)
+    })
+    cache.watcher = watcher
+  } catch {}
+}
+
+function rebuildDerivedIndexes(cache) {
+  const entries = [...cache.entriesBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
+  cache.slugByLowerSlug = new Map()
+  cache.slugByLowerName = new Map()
+  cache.orderedList = []
+  cache.activeList = []
+
+  for (const entry of entries) {
+    const lesson = entry.lesson
+    cache.orderedList.push(lesson)
+    const lowerSlug = lesson.slug.toLowerCase()
+    if (!cache.slugByLowerSlug.has(lowerSlug)) cache.slugByLowerSlug.set(lowerSlug, lesson.slug)
+    const lowerName = lesson.name.toLowerCase()
+    if (!cache.slugByLowerName.has(lowerName)) cache.slugByLowerName.set(lowerName, lesson.slug)
+    if (lesson.status !== 'archived') {
+      cache.activeList.push({
+        lesson,
+        triggers: mergeUniqueTerms([lesson.name], [...lesson.triggers, ...lesson.tags]),
+        lowerTagMap: new Map(lesson.tags.map(tag => [tag.toLowerCase(), tag])),
+      })
+    }
+  }
+}
+
+function loadEntryFromFile(dir, file, prev) {
+  const slug = file.slice(0, -3)
+  const filePath = join(dir, file)
+  const st = safeStat(filePath)
+  if (!st) return null
+  if (prev && !prev.forceReload && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+    return prev
+  }
+  const raw = readFileSync(filePath, 'utf8')
+  return {
+    slug,
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    lesson: parseLessonMarkdown(raw, slug),
+    forceReload: false,
+  }
+}
+
+function syncCache(home, { verifyFiles } = {}) {
+  const cache = getCacheState(home)
+  const dir = lessonsDir(home)
+  const dirStat = safeStat(dir)
+  if (!dirStat) {
+    if (!cache.initialized || cache.entriesBySlug.size > 0 || cache.dirMtimeMs !== null) {
+      cache.entriesBySlug.clear()
+      cache.dirtySlugs.clear()
+      cache.dirMtimeMs = null
+      cache.initialized = true
+      cache.dirty = false
+      cache.generation += 1
+      rebuildDerivedIndexes(cache)
+    }
+    closeCacheWatcher(cache)
+    return cache
+  }
+
+  ensureWatcherAttached(home, cache)
+
+  const dirChanged = cache.dirMtimeMs !== dirStat.mtimeMs
+  const needsFileVerify = verifyFiles === true || (!cache.watcher && verifyFiles !== false)
+  if (cache.initialized && !cache.dirty && !dirChanged && !needsFileVerify) {
+    return cache
+  }
+
+  let changed = false
+  if (!cache.initialized || dirChanged || (cache.dirty && cache.dirtySlugs.size === 0)) {
+    const files = readdirSync(dir)
+      .filter(name => name.endsWith('.md'))
+      .sort()
+    const nextSlugs = new Set()
+    for (const file of files) {
+      const slug = file.slice(0, -3)
+      nextSlugs.add(slug)
+      const prev = cache.entriesBySlug.get(slug)
+      const next = loadEntryFromFile(dir, file, prev)
+      if (!next) continue
+      if (!prev || next !== prev) {
+        cache.entriesBySlug.set(slug, next)
+        changed = true
+      }
+    }
+    for (const existingSlug of cache.entriesBySlug.keys()) {
+      if (!nextSlugs.has(existingSlug)) {
+        cache.entriesBySlug.delete(existingSlug)
+        changed = true
+      }
+    }
+  } else if (cache.dirty && cache.dirtySlugs.size > 0) {
+    for (const slug of cache.dirtySlugs) {
+      const prev = cache.entriesBySlug.get(slug)
+      const next = loadEntryFromFile(dir, `${slug}.md`, prev ? { ...prev, forceReload: true } : null)
+      if (!next) {
+        if (prev) {
+          cache.entriesBySlug.delete(slug)
+          changed = true
+        }
+      } else {
+        cache.entriesBySlug.set(slug, next)
+        changed = true
+      }
+    }
+  } else if (needsFileVerify) {
+    for (const [slug, prev] of cache.entriesBySlug.entries()) {
+      const next = loadEntryFromFile(dir, `${slug}.md`, prev)
+      if (!next) {
+        cache.entriesBySlug.delete(slug)
+        changed = true
+      } else if (next !== prev) {
+        cache.entriesBySlug.set(slug, next)
+        changed = true
+      }
+    }
+  }
+
+  cache.dirtySlugs.clear()
+  cache.dirMtimeMs = dirStat.mtimeMs
+  cache.initialized = true
+  cache.dirty = false
+
+  if (changed || cache.orderedList.length !== cache.entriesBySlug.size) {
+    cache.generation += 1
+    rebuildDerivedIndexes(cache)
+  }
+  return cache
+}
+
+function writeThroughLesson(home, slug, lesson) {
+  const cache = getCacheState(home)
+  const dir = lessonsDir(home)
+  const dirStat = safeStat(dir)
+  const fileStat = safeStat(lessonPath(home, slug))
+  ensureWatcherAttached(home, cache)
+  if (fileStat) {
+    cache.entriesBySlug.set(slug, {
+      slug,
+      mtimeMs: fileStat.mtimeMs,
+      size: fileStat.size,
+      lesson,
+      forceReload: false,
+    })
+  } else {
+    cache.entriesBySlug.delete(slug)
+  }
+  cache.dirtySlugs.delete(slug)
+  cache.dirMtimeMs = dirStat?.mtimeMs ?? null
+  cache.initialized = true
+  cache.dirty = false
+  cache.generation += 1
+  rebuildDerivedIndexes(cache)
+}
+
+export function invalidateLessonCache(home, slug) {
+  const cache = getCacheState(home)
+  cache.generation += 1
+  cache.dirty = true
+  if (typeof slug === 'string' && slug.trim() !== '') {
+    cache.dirtySlugs.add(slug.trim())
+  } else {
+    cache.dirtySlugs.clear()
+    cache.initialized = false
+  }
+}
+
+export function getLessonCacheGeneration(home) {
+  return getCacheState(home).generation
+}
+
+export function watchLessonsDir(home) {
+  const cache = getCacheState(home)
+  cache.watchRefCount += 1
+  ensureWatcherAttached(home, cache)
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    cache.watchRefCount = Math.max(0, cache.watchRefCount - 1)
+    if (cache.watchRefCount === 0) {
+      closeCacheWatcher(cache)
+    }
+  }
+}
 
 export function lessonsDir(home) {
   return join(home, LESSONS_DIR)
@@ -128,22 +379,17 @@ export function serializeLessonMarkdown(lesson) {
   return `${lines.join('\n').replace(/\n+$/, '')}\n`
 }
 
-export function listLessons(home) {
-  const dir = lessonsDir(home)
-  let files = []
-  try {
-    files = readdirSync(dir)
-      .filter(name => name.endsWith('.md'))
-      .sort()
-  } catch (error) {
-    if (error?.code === 'ENOENT') return []
-    throw error
-  }
-  return files.map((file) => {
-    const slug = file.slice(0, -3)
-    const raw = readFileSync(join(dir, file), 'utf8')
-    return parseLessonMarkdown(raw, slug)
-  })
+export function listLessons(home, { verifyFiles } = {}) {
+  const cache = syncCache(home, { verifyFiles })
+  return [...cache.orderedList]
+}
+
+function lessonMatchesQuery(lesson, lower, targetSlug) {
+  return (
+    lesson.slug.toLowerCase() === lower
+    || lesson.slug === targetSlug
+    || lesson.name.toLowerCase() === lower
+  )
 }
 
 export function readLesson(home, nameOrSlug) {
@@ -151,12 +397,50 @@ export function readLesson(home, nameOrSlug) {
   if (query === '') return undefined
   const lower = query.toLowerCase()
   const targetSlug = lessonSlug(query)
-  const all = listLessons(home)
-  return all.find(lesson => (
-    lesson.slug.toLowerCase() === lower
-    || lesson.slug === targetSlug
-    || lesson.name.toLowerCase() === lower
-  ))
+  const cache = syncCache(home, { verifyFiles: false })
+
+  const candidateSlug = (
+    cache.slugByLowerSlug.get(lower)
+    ?? (cache.entriesBySlug.has(targetSlug) ? targetSlug : undefined)
+    ?? cache.slugByLowerName.get(lower)
+    ?? targetSlug
+  )
+
+  if (candidateSlug) {
+    const filePath = lessonPath(home, candidateSlug)
+    const st = safeStat(filePath)
+    if (!st) {
+      if (cache.entriesBySlug.has(candidateSlug)) {
+        cache.entriesBySlug.delete(candidateSlug)
+        cache.generation += 1
+        rebuildDerivedIndexes(cache)
+      }
+    } else {
+      const prev = cache.entriesBySlug.get(candidateSlug)
+      if (!prev || prev.mtimeMs !== st.mtimeMs || prev.size !== st.size || cache.dirtySlugs.has(candidateSlug)) {
+        const raw = readFileSync(filePath, 'utf8')
+        const parsed = parseLessonMarkdown(raw, candidateSlug)
+        cache.entriesBySlug.set(candidateSlug, {
+          slug: candidateSlug,
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          lesson: parsed,
+          forceReload: false,
+        })
+        cache.dirtySlugs.delete(candidateSlug)
+        cache.generation += 1
+        rebuildDerivedIndexes(cache)
+        if (lessonMatchesQuery(parsed, lower, targetSlug)) {
+          return parsed
+        }
+      } else if (lessonMatchesQuery(prev.lesson, lower, targetSlug)) {
+        return prev.lesson
+      }
+    }
+  }
+
+  const verified = syncCache(home, { verifyFiles: true })
+  return verified.orderedList.find(lesson => lessonMatchesQuery(lesson, lower, targetSlug))
 }
 
 function nextLessonEntryId(entries) {
@@ -286,7 +570,9 @@ export async function upsertLesson(home, options) {
 
   const markdown = serializeLessonMarkdown(lesson)
   await atomicWriteFile(lessonPath(home, slug), markdown)
-  return { ok: true, slug, entryId, lesson: parseLessonMarkdown(markdown, slug) }
+  const saved = parseLessonMarkdown(markdown, slug)
+  writeThroughLesson(home, slug, saved)
+  return { ok: true, slug, entryId, lesson: saved }
 }
 
 export async function deleteLesson(home, nameOrSlug, { force = false } = {}) {
@@ -300,6 +586,7 @@ export async function deleteLesson(home, nameOrSlug, { force = false } = {}) {
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
+  writeThroughLesson(home, lesson.slug, null)
   return { ok: true, slug: lesson.slug }
 }
 
@@ -315,15 +602,13 @@ export function matchLessonsInText(home, text, { tags = [] } = {}) {
   )
   if (!hasText && requestedTagSet.size === 0) return []
 
-  const lessons = listLessons(home)
+  const cache = syncCache(home)
   const matched = []
 
-  for (const lesson of lessons) {
-    if (lesson.status === 'archived') continue
+  for (const { lesson, triggers, lowerTagMap } of cache.activeList) {
     let bestIndex = -1
     let bestTrigger
     if (hasText) {
-      const triggers = mergeUniqueTerms([lesson.name], [...lesson.triggers, ...lesson.tags])
       for (const trigger of triggers) {
         const idx = triggerMatchIndex(trigger, input, lowerText)
         if (idx !== -1 && (bestIndex === -1 || idx < bestIndex)) {
@@ -333,9 +618,12 @@ export function matchLessonsInText(home, text, { tags = [] } = {}) {
       }
     }
 
-    const matchedTags = requestedTagSet.size > 0
-      ? lesson.tags.filter(tag => requestedTagSet.has(tag.toLowerCase()))
-      : []
+    const matchedTags = []
+    if (requestedTagSet.size > 0) {
+      for (const [lowerTag, tag] of lowerTagMap.entries()) {
+        if (requestedTagSet.has(lowerTag)) matchedTags.push(tag)
+      }
+    }
 
     if (bestIndex !== -1 || matchedTags.length > 0) {
       matched.push({
@@ -408,6 +696,7 @@ export async function redactLessonsForForget(home, { anchors = [], keyword, forc
     if (changed) {
       const nextRaw = serializeLessonMarkdown({ ...lesson, entries: nextEntries })
       await atomicWriteFile(lessonPath(home, lesson.slug), nextRaw)
+      writeThroughLesson(home, lesson.slug, parseLessonMarkdown(nextRaw, lesson.slug))
       updatedLessons.push(lesson.slug)
     }
   }

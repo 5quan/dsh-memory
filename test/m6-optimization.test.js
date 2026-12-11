@@ -381,8 +381,8 @@ test('SQLite v3->v4 migration, local Float32Array vector BLOB + RRF hybrid searc
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
   })
 
-  // 1. Verify v3 -> v5 schema migration & rollover_state lease/backoff columns
-  assert.equal(rt.store.db.prepare('PRAGMA user_version').get().user_version, 5)
+  // 1. Verify v3 -> v6 schema migration & rollover_state + buffer_items columns
+  assert.equal(rt.store.db.prepare('PRAGMA user_version').get().user_version, 6)
   const cols = rt.store.db.prepare("PRAGMA table_info('session_state')").all().map(c => c.name)
   assert.equal(cols.includes('scene_mode'), true)
   const rolloverCols = rt.store.db.prepare("PRAGMA table_info('rollover_state')").all().map(c => c.name)
